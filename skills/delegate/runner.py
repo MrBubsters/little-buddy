@@ -2,6 +2,7 @@
 records the outcome and tells the owner. Driven by the skill's on_tick (every ~30 s)."""
 import asyncio
 import os
+import time
 from datetime import datetime
 
 import config
@@ -184,8 +185,8 @@ def continue_task(task_id: int, message: str) -> str:
         return f"Error: no ticket #{task_id}."
     if t["status"] in store.TASK_ACTIVE:
         return f"Error: ticket #{task_id} is still {t['status']}; wait for it to finish (or `!cancel {task_id}`)."
-    if t["status"] == "closed":
-        return f"Error: ticket #{task_id} is closed; open a new ticket instead."
+    if t["status"] in ("closed", "merged"):
+        return f"Error: ticket #{task_id} is {t['status']}; open a new ticket instead."
     if len(message.strip()) < 5:
         return "Error: say what the agent should do next."
     store.add_run(task_id, message)
@@ -227,6 +228,58 @@ async def close(task_id: int) -> str:
             return f"Error: couldn't remove the worktree: {e}"
     store.update_task(task_id, status="closed")
     return f"Closed ticket #{task_id}; worktree removed."
+
+
+# ---------- PR status ----------
+PR_STATES = {"OPEN": "awaiting_review", "MERGED": "merged", "CLOSED": "pr_closed"}
+_last_pr_sync = 0.0
+
+
+async def pr_state(url: str) -> str | None:
+    """OPEN, MERGED or CLOSED from GitHub; None when gh can't tell (offline, no access)."""
+    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "state", "--jq", ".state")
+    return out.strip().upper() if out else None
+
+
+async def sync_prs(notify: bool = True) -> list[str]:
+    """Bring tickets waiting on a PR in line with GitHub. Returns one line per ticket that changed."""
+    tasks = [t for t in store.list_tasks(store.TASK_PR, limit=100) if t["pr_url"]]
+    states = await asyncio.gather(*(pr_state(t["pr_url"]) for t in tasks))
+    changes = []
+    for t, state in zip(tasks, states):
+        new = PR_STATES.get(state or "")
+        if not new or new == t["status"] or store.get_task(t["id"])["status"] != t["status"]:
+            continue  # unknown, unchanged, or a follow-up started meanwhile
+        line = f"{store.ICONS[new]} Ticket #{t['id']} ({t['repository']}): PR {state.lower()} — {t['pr_url']}"
+        if new == "merged":
+            line += await _remove_merged_worktree(t)
+        store.update_task(t["id"], status=new)
+        changes.append(line)
+    if changes and notify:
+        await app.notify("\n".join(changes), "main")
+    return changes
+
+
+async def maybe_sync_prs() -> None:
+    """Every AGENT_PR_SYNC_MINUTES (and right after a start), check PRs in the background."""
+    global _last_pr_sync
+    if config.AGENT_PR_SYNC_MINUTES <= 0 or time.monotonic() - _last_pr_sync < config.AGENT_PR_SYNC_MINUTES * 60:
+        return
+    _last_pr_sync = time.monotonic()
+    changes = await sync_prs()
+    if changes:
+        print(f"[delegate] PR sync: {len(changes)} ticket(s) updated")
+
+
+async def _remove_merged_worktree(t: dict) -> str:
+    """The work is in the base branch now, so the worktree can go, unless it holds uncommitted changes."""
+    if store.is_new_project(t) or not t["worktree"] or not os.path.isdir(t["worktree"]):
+        return ""
+    try:
+        await _git(config.AGENT_REPOS[t["repository"]], "worktree", "remove", t["worktree"])  # no --force: keeps dirty ones
+        return " · worktree removed"
+    except (RuntimeError, KeyError):
+        return " · worktree kept (it has uncommitted changes)"
 
 
 def recover() -> None:

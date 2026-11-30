@@ -74,11 +74,20 @@ cd ~/minecraft-ai && echo "say hi" | ~/.local/bin/claude -p --output-format json
 | "how's the pathfinding fix going?" | The model answers from `ticket_status`. |
 | `!continue 3 also add a test for the lava case` | A follow-up run that resumes the same Claude session. |
 | `!cancel 3` | Stops a queued or running ticket. |
-| `!close 3` | Removes the worktree after the PR is merged (the branch stays on GitHub). |
+| `!close 3` | Removes the worktree (merged PRs do this on their own; the branch stays on GitHub). |
+| `!prs` | Checks ticket PRs on GitHub now: merged, closed or reopened ones update their ticket. |
 | "have GPT write the docs for..." / "use opus for this one" | `worker=cheap` / `worker=strong`. Otherwise the assistant picks: cheap for docs, summaries and small changes, standard for ordinary fixes and features. |
 
 Statuses: `queued → running → awaiting_review` (a PR exists) or `completed` (no PR), `failed`,
 `cancelled`, `closed`.
+
+**PRs are followed on GitHub.** Every `AGENT_PR_SYNC_MINUTES` (default 10), and whenever you ask about
+tickets, the bot checks each ticket PR with `gh` and posts what changed:
+- merged → `merged` 🟣, and the worktree is removed (kept if it has uncommitted changes);
+- closed without merging → `pr_closed` 🚫 (the worktree stays, so `!continue` still works);
+- reopened → back to `awaiting_review`.
+
+`!prs` checks right away and lists the tickets still waiting on a PR.
 
 **Branches and PRs.** Each ticket works on `agent/<ticket>-<gist-of-the-objective>` (for example
 `agent/11-escalate-unrelated-bugs-issues`). Every PR body starts with the same header, which the bot adds if
