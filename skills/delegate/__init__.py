@@ -73,13 +73,15 @@ def resolve_target(repository: str | None, project_name: str, objective: str) ->
 
 
 @tool(owner_only=True, enabled=_enabled)
-def ticket_status(ticket: Annotated[int, "Ticket number; 0 = recent tickets."] = 0) -> str:
-    """Status of coding tickets."""
+async def ticket_status(ticket: Annotated[int, "Ticket number; 0 = recent tickets."] = 0) -> str:
+    """Status of coding tickets (PRs are checked on GitHub first, so merged or closed ones are current)."""
+    changes = await runner.sync_prs(notify=False)
+    head = ("Updated from GitHub:\n" + "\n".join(changes) + "\n\n") if changes else ""
     if ticket:
         t = store.get_task(ticket)
-        return detail(t) if t else f"Error: no ticket #{ticket}."
+        return head + detail(t) if t else f"Error: no ticket #{ticket}."
     tasks = store.list_tasks(limit=6)
-    return "\n".join(store.describe(t, runner.LIVE.get(t["id"])) for t in tasks) or "No coding tickets yet."
+    return head + ("\n".join(store.describe(t, runner.LIVE.get(t["id"])) for t in tasks) or "No coding tickets yet.")
 
 
 @tool(writes=True, owner_only=True, enabled=_enabled)
@@ -114,13 +116,23 @@ def context(ctx: ToolContext, query: str) -> str | None:
 
 # ---------- commands ----------
 @command("!tickets", "coding tickets handed to agents")
-def _tickets_cmd(args: str, ctx) -> str:
-    return ticket_status(0)
+async def _tickets_cmd(args: str, ctx) -> str:
+    return await ticket_status(0)
 
 
 @command("!ticket", "details of one coding ticket: `!ticket <n>`")
-def _ticket_cmd(args: str, ctx) -> str:
-    return ticket_status(_num(args)) if _num(args) else "Usage: `!ticket <number>`"
+async def _ticket_cmd(args: str, ctx) -> str:
+    return await ticket_status(_num(args)) if _num(args) else "Usage: `!ticket <number>`"
+
+
+@command("!prs", "check ticket PRs on GitHub now (merged / closed / reopened)")
+async def _prs_cmd(args: str, ctx) -> str:
+    changes = await runner.sync_prs(notify=False)
+    waiting = store.list_tasks(store.TASK_PR, limit=20)
+    lines = changes or ["No changes: every ticket PR is as GitHub says."]
+    if waiting:
+        lines += ["", "Still waiting on a PR:"] + ["  " + store.describe(t) for t in waiting]
+    return "\n".join(lines)
 
 
 @command("!cancel", "stop a coding ticket: `!cancel <n>`")
@@ -207,3 +219,4 @@ async def on_start() -> None:
 async def on_tick() -> None:
     if _enabled():
         await runner.tick()
+        await runner.maybe_sync_prs()

@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,11 @@ class DelegateTest(unittest.TestCase):
         async def fake_ensure(task, pr):
             self.pr_bodies.append((task["id"], pr))
         runner._ensure_pr_body = fake_ensure
+        self.pr_states = {}  # url -> "OPEN" / "MERGED" / "CLOSED"; never ask the real GitHub
+
+        async def fake_state(url):
+            return self.pr_states.get(url)
+        runner.pr_state = fake_state
         config.AGENT_AUTO_RETRIES = 1
         for f in (_log, _oc_log):
             if os.path.exists(f):
@@ -331,6 +337,60 @@ class DelegateTest(unittest.TestCase):
         self.assertIn("Closed", run(skills.run_command(f"!close {t['id']}", ToolContext())))
         self.assertFalse(os.path.exists(worktree))
         self.assertEqual(store.get_task(t["id"])["status"], "closed")
+
+    def fresh_worktrees(self):
+        """Ticket ids restart in every test, so clear worktrees earlier tests left at the same paths."""
+        shutil.rmtree(config.AGENT_WORKTREES, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=_repo, check=True)
+
+    def test_pr_status_follows_github(self):
+        self.fresh_worktrees()
+        t = self.delegate()
+        run(drain())
+        t = store.get_task(t["id"])
+        self.assertEqual(t["status"], "awaiting_review")
+        self.assertTrue(os.path.isdir(t["worktree"]))
+        self.sent.clear()
+
+        self.pr_states[t["pr_url"]] = "OPEN"
+        self.assertEqual(run(runner.sync_prs()), [])  # nothing changed, nothing sent
+        self.assertEqual(self.sent, [])
+
+        self.pr_states[t["pr_url"]] = "CLOSED"
+        run(runner.sync_prs())
+        self.assertEqual(store.get_task(t["id"])["status"], "pr_closed")
+        self.assertIn("PR closed", self.sent[-1])
+        self.assertTrue(os.path.isdir(t["worktree"]))  # kept, so it can be continued
+
+        self.pr_states[t["pr_url"]] = "OPEN"
+        run(runner.sync_prs())
+        self.assertEqual(store.get_task(t["id"])["status"], "awaiting_review")
+
+        self.pr_states[t["pr_url"]] = "MERGED"
+        out = run(skills.run_command("!tickets", ToolContext()))  # asking about tickets refreshes them
+        self.assertIn("Updated from GitHub", out)
+        self.assertIn("merged", out)
+        self.assertEqual(store.get_task(t["id"])["status"], "merged")
+        self.assertFalse(os.path.isdir(t["worktree"]))  # merged: worktree cleaned up
+        self.assertIn("Error", runner.continue_task(t["id"], "one more change please"))
+
+    def test_merged_pr_keeps_a_dirty_worktree(self):
+        self.fresh_worktrees()
+        t = self.delegate()
+        run(drain())
+        t = store.get_task(t["id"])
+        with open(os.path.join(t["worktree"], "scratch.txt"), "w") as f:
+            f.write("uncommitted")
+        self.pr_states[t["pr_url"]] = "MERGED"
+        self.assertIn("worktree kept", run(runner.sync_prs())[0])
+        self.assertTrue(os.path.isdir(t["worktree"]))
+
+    def test_unknown_pr_state_changes_nothing(self):
+        t = self.delegate()
+        run(drain())
+        self.assertEqual(run(skills.run_command("!prs", ToolContext())).splitlines()[0],
+                         "No changes: every ticket PR is as GitHub says.")
+        self.assertEqual(store.get_task(t["id"])["status"], "awaiting_review")
 
     def test_recover_marks_interrupted_runs(self):
         t = self.delegate()

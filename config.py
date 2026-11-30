@@ -166,6 +166,8 @@ AGENT_PERMISSION_MODE = os.getenv("AGENT_PERMISSION_MODE", "auto")
 AGENT_TIMEOUT_MINUTES = int(os.getenv("AGENT_TIMEOUT_MINUTES", "45"))
 # How many times a run interrupted by a transient error (network, TLS, provider 5xx, rate limit) is resumed on its own.
 AGENT_AUTO_RETRIES = int(os.getenv("AGENT_AUTO_RETRIES", "1"))
+# How often (minutes) ticket PRs are checked on GitHub, so merged or closed PRs update their ticket. 0 = off.
+AGENT_PR_SYNC_MINUTES = float(os.getenv("AGENT_PR_SYNC_MINUTES", "10"))
 # Where per-task git worktrees are created (outside the repositories themselves).
 AGENT_WORKTREES = os.path.expanduser(os.getenv("AGENT_WORKTREES", "~/.cache/little-buddy/worktrees"))
 

@@ -1,6 +1,7 @@
 """Tables for delegated work: a *ticket* (table agent_tasks) is the durable objective, a *run* is one agent attempt at it.
 
     task: queued -> running -> awaiting_review (a PR exists) | completed | failed | cancelled -> closed
+          awaiting_review <-> pr_closed (closed without merging), -> merged (follows the PR on GitHub)
     run:  queued -> running -> completed | failed | cancelled
 """
 import re
@@ -10,7 +11,8 @@ import config
 from core import db
 
 TASK_ACTIVE = ("queued", "running")
-TASK_OPEN = ("queued", "running", "awaiting_review", "completed", "failed")  # anything not closed/cancelled
+TASK_OPEN = ("queued", "running", "awaiting_review", "pr_closed", "completed", "failed")  # not closed/merged/cancelled
+TASK_PR = ("awaiting_review", "pr_closed")  # their PR's state on GitHub can still change
 
 db.ensure_schema("""
 CREATE TABLE IF NOT EXISTS agent_tasks(
@@ -174,7 +176,7 @@ def pr_url(text: str | None) -> str | None:
 
 # ---------- display ----------
 ICONS = {"queued": "⏳", "running": "🔧", "awaiting_review": "👀", "completed": "✅", "failed": "❌",
-         "cancelled": "🛑", "closed": "📦"}
+         "cancelled": "🛑", "closed": "📦", "merged": "🟣", "pr_closed": "🚫"}
 
 
 def _age(ts_str: str | None) -> str:

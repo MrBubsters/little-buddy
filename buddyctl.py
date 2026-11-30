@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 
-TERMINAL = ("awaiting_review", "completed", "failed", "cancelled", "closed")
+TERMINAL = ("awaiting_review", "pr_closed", "merged", "completed", "failed", "cancelled", "closed")
 
 
 def settings() -> tuple[str, str]:
