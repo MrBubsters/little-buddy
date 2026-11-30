@@ -13,7 +13,7 @@ import re
 from datetime import timedelta
 
 import config
-from core import db, llm, memory, skills, style
+from core import areas, db, llm, memory, skills, style
 from core.tools import REGISTRY, ToolContext
 
 DEFAULT_PERSONA = """You are {name}, {owner}'s personal AI assistant. You run privately on their own computer.
@@ -55,6 +55,8 @@ def _guides(ctx: ToolContext, tool_skills: set[str]) -> list[str]:
     """How-to text from skills whose tools are available. Static, so it lives in the cached system prompt."""
     out = []
     for name, mod in skills.SKILLS.items():
+        if not areas.allows(ctx.area, name):
+            continue
         guide = getattr(mod, "GUIDE", None)
         has_tools = any(t.skill == name for t in REGISTRY.tools.values())
         if guide and (name in tool_skills or not has_tools):
@@ -68,6 +70,8 @@ async def _live_context(ctx: ToolContext, query: str) -> list[str]:
     """Each skill's `context` hook: information that changes from message to message."""
     out = []
     for name, fn in skills.hooks("context"):
+        if not areas.allows(ctx.area, name):
+            continue
         try:
             text = fn(ctx, query)
             text = await text if inspect.isawaitable(text) else text
@@ -106,7 +110,7 @@ def system_prompt(ctx: ToolContext, tool_skills: set[str]) -> str:
     the unchanged start of a prompt from its cache, and on slower GPUs re-reading a few thousand
     tokens on every message costs seconds. Changing parts go in the <context> block instead.
     """
-    parts = [persona(), style.for_mode(ctx.mode), *_guides(ctx, tool_skills),
+    parts = [persona(), areas.note(ctx.area), style.for_mode(ctx.mode), *_guides(ctx, tool_skills),
              RULES.replace("{owner}", config.owner()), CONTEXT_NOTE]
     return "\n\n".join(p for p in parts if p)
 

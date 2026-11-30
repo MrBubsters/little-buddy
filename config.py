@@ -24,6 +24,11 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID") or 0)
 # Optional server channel for chatting + reminders. 0 = DMs only.
 CHANNEL_ID = int(os.getenv("CHANNEL_ID") or 0)
+# Optional channels that split the assistant by area. Each channel has its own chat history and
+# only the skills it needs, so the prompt stays small: work = work items and the work check-in,
+# personal = everything else in the planner; CHANNEL_ID (or DMs) = agents and general chat.
+WORK_CHANNEL_ID = int(os.getenv("WORK_CHANNEL_ID") or 0)
+PERSONAL_CHANNEL_ID = int(os.getenv("PERSONAL_CHANNEL_ID") or 0)
 
 # --- Language model -------------------------------------------------------------------------
 # Provider: "ollama" (default), or "openai" for any OpenAI-compatible server
@@ -61,6 +66,15 @@ PERSONA_FILE = os.getenv("PERSONA_FILE", os.path.join(_DATA, "persona.md"))
 # Skills (folders/modules in skills/) to turn off, comma-separated, e.g. "web,checkins".
 SKILLS_DISABLED = _list("SKILLS_DISABLED")
 # Extra folders to load skills from (your own plug-ins), separated by ";" on Windows or ":" elsewhere.
+# Skills hidden in each area's channel (comma-separated). Empty = the defaults below.
+_AREA_SKILLS_OFF_DEFAULT = {
+    "work": "delegate,web",
+    "personal": "delegate,checkins",
+    # The main channel hands plans and check-ins to the area channels, but only once they exist.
+    "main": ",".join((["planner"] if WORK_CHANNEL_ID and PERSONAL_CHANNEL_ID else [])
+                     + (["checkins"] if WORK_CHANNEL_ID else [])),
+}
+AREA_SKILLS_OFF = {a: set(_list(f"{a.upper()}_CHANNEL_SKILLS_OFF", d)) for a, d in _AREA_SKILLS_OFF_DEFAULT.items()}
 SKILL_PATHS = [p for p in os.getenv("SKILL_PATHS", "").split(os.pathsep) if p.strip()]
 # Upper bound on chat messages the model sees; the context budget usually trims earlier.
 HISTORY_MESSAGES = int(os.getenv("HISTORY_MESSAGES", "40"))

@@ -31,16 +31,18 @@ CREATE TABLE IF NOT EXISTS jobs(
     last_result TEXT
 );
 """)
+db.add_column("jobs", "area", "TEXT NOT NULL DEFAULT 'main'")  # the channel it was set up in
 
 
-def add(title: str, payload: str, at: datetime, action: str = "agent", recurrence: str = "none") -> dict:
+def add(title: str, payload: str, at: datetime, action: str = "agent", recurrence: str = "none",
+        area: str = "main") -> dict:
     if action not in ACTIONS:
         raise ValueError(f"action must be one of {ACTIONS}")
     if recurrence not in db.RECURRENCES:
         raise ValueError(f"recurrence must be one of {db.RECURRENCES}")
     cur = db.conn.execute(
-        "INSERT INTO jobs(title,action,payload,next_run,recurrence,created_at) VALUES(?,?,?,?,?,?)",
-        (title.strip(), action, payload.strip(), db.fmt(at), recurrence, db.fmt(db.now())))
+        "INSERT INTO jobs(title,action,payload,next_run,recurrence,created_at,area) VALUES(?,?,?,?,?,?,?)",
+        (title.strip(), action, payload.strip(), db.fmt(at), recurrence, db.fmt(db.now()), area or "main"))
     db.conn.commit()
     return get(cur.lastrowid)
 
@@ -77,8 +79,10 @@ def _reschedule(j: dict) -> None:
 
 
 async def run_job(j: dict) -> str:
+    from core import areas
+    area = areas.resolve(j.get("area"))
     if j["action"] == "message":
-        await app.notify(j["payload"])
+        await app.notify(j["payload"], area)
         return "sent"
     from core import agent
     from core.tools import ToolContext
@@ -88,10 +92,11 @@ async def run_job(j: dict) -> str:
     instruction = (f"[Scheduled job #{j['id']} you set up earlier is due now: \"{j['payload']}\".{note} "
                    f"Carry it out, using tools if needed, then write the message to send {config.owner()}. "
                    f"If it turns out nothing is worth telling them, reply with exactly SKIP.]")
-    reply = await agent.chat(instruction, ToolContext(mode="scheduled", conversation="main"))
+    ctx = ToolContext(mode="scheduled", conversation=area, area=area)
+    reply = await agent.chat(instruction, ctx)
     if reply.strip().upper().startswith("SKIP"):
         return "skipped"
-    await app.notify(reply)
+    await app.notify(reply, area)
     return "sent"
 
 

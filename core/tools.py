@@ -20,6 +20,8 @@ import typing
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Literal, get_args, get_origin
 
+from core import areas
+
 
 @dataclass
 class ToolContext:
@@ -29,6 +31,7 @@ class ToolContext:
     is_owner: bool = True        # False for someone other than the owner (owner_only tools are hidden)
     mode: str = "text"           # "text", "scheduled" (a job the agent set up), or a mode a front-end adds
     frontend: str = "discord"    # which interface the message came from
+    area: str = ""               # "main", "work" or "personal" (see core/areas.py); "" = every skill
     extra: dict = field(default_factory=dict)
 
 
@@ -151,7 +154,8 @@ class Registry:
             del self.tools[n]
 
     def available(self, ctx: ToolContext) -> list[Tool]:
-        return [t for t in self.tools.values() if t.is_enabled() and (ctx.is_owner or not t.owner_only)]
+        return [t for t in self.tools.values() if t.is_enabled() and (ctx.is_owner or not t.owner_only)
+                and areas.allows(ctx.area, t.skill)]
 
     def get(self, name: str) -> Tool | None:
         return self.tools.get(name)
@@ -162,6 +166,8 @@ class Registry:
             return f"Error: unknown tool '{name}'. Available: {', '.join(x.name for x in self.available(ctx))}"
         if t.owner_only and not ctx.is_owner:
             return "Error: only the owner can do that."
+        if not areas.allows(ctx.area, t.skill):
+            return f"Error: '{name}' isn't available in this channel."
         try:
             return await t.run(args, ctx)
         except Exception as e:  # report back so the model can correct itself
