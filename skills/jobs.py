@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from core import db, scheduler
 from core.skills import command
-from core.tools import tool
+from core.tools import ToolContext, tool
 
 GUIDE = """Scheduled jobs (things YOU do later, unprompted):
 - Use schedule_job when {owner} wants you to act later or repeatedly: check in about something, follow up, \
@@ -22,13 +22,14 @@ def schedule_job(instruction: Annotated[str, "What to do when it runs, written a
                  at: Annotated[str, f"First run, local time: {db.WHEN_HELP}."],
                  repeat: Literal["none", "hourly", "daily", "weekdays", "weekly", "monthly", "yearly"] = "none",
                  title: Annotated[str, "Short label for listings."] = "",
-                 send_as_is: Annotated[bool, "true = send the instruction text verbatim instead of acting on it."] = False) -> str:
+                 send_as_is: Annotated[bool, "true = send the instruction text verbatim instead of acting on it."] = False,
+                 ctx: ToolContext = None) -> str:
     """Schedule something for you to do later, once or repeatedly (a check-in, follow-up or recurring message)."""
     when = db.parse(at)  # a date alone runs at 09:00
     if when < db.now():
         return f"Error: {at} is in the past (now is {db.fmt(db.now())})."
     job = scheduler.add(title or instruction[:60], instruction, when,
-                        "message" if send_as_is else "agent", repeat)
+                        "message" if send_as_is else "agent", repeat, (ctx.area if ctx else "") or "main")
     return "Scheduled: " + scheduler.describe(job)
 
 

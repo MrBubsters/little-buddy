@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Annotated, Literal
 
 import config
-from core import db, skills
+from core import areas, db, skills
 from core.app import app
 from core.skills import command
 from core.tools import ToolContext, tool
@@ -73,11 +73,20 @@ async def add_item(title: str, kind: Kind, category: Category, due_at: When = No
     return "Saved: " + saved
 
 
+def _scope(ctx: ToolContext | None, category: str | None) -> tuple[str | None, str | None]:
+    """(category, excluded category) for a query: an explicit category wins, otherwise the channel's area."""
+    area = ctx.area if ctx and areas.split() else ""
+    if category:
+        return category, None
+    return ("work", None) if area == "work" else (None, "work") if area == "personal" else (None, None)
+
+
 @tool
 def list_items(days_ahead: int = 7, category: Category = None,
-               include_done: Annotated[bool, "Also show finished items."] = False) -> str:
+               include_done: Annotated[bool, "Also show finished items."] = False, ctx: ToolContext = None) -> str:
     """List items: overdue, upcoming within days_ahead, and undated (open ones unless include_done)."""
-    items = store.list_items(int(days_ahead or 7), category or None, include_done=bool(include_done))
+    only, skip = _scope(ctx, category)
+    items = store.list_items(int(days_ahead or 7), only, include_done=bool(include_done), exclude_category=skip)
     return "\n".join(store.describe(i) for i in items) or "Nothing found."
 
 
@@ -159,13 +168,14 @@ def _restore_cmd(args: str, ctx) -> str:
 
 @tool
 def recap(days: Annotated[int, "How far back. 'This week' = days since Monday, plus 1."] = 7,
-          category: Category = None) -> str:
+          category: Category = None, ctx: ToolContext = None) -> str:
     """What the user got done and what happened in the last N days: finished items, check-in answers and
     past events. Use for 'what did I do / accomplish this week?'."""
     n = db.now()
     days = max(1, int(days or 7))
     since = (n - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    keep = (lambda i: i["category"] == category) if category else (lambda i: True)
+    only, skip = _scope(ctx, category)
+    keep = lambda i: (not only or i["category"] == only) and i["category"] != skip  # noqa: E731
     done = [i for i in store.done_since(since) if keep(i)]
     events = [i for i in store.events_between(since, n) if keep(i)]
     parts = [f"Recap from {since.strftime('%a %b %d')} to now ({n.strftime('%a %b %d %H:%M')}). "
@@ -173,7 +183,7 @@ def recap(days: Annotated[int, "How far back. 'This week' = days since Monday, p
              "Finished items:\n" + ("\n".join("  " + store.describe(i) for i in done) or "  (none recorded)"),
              "Events that already happened:\n" + ("\n".join("  " + store.describe(i) for i in events) or "  (none)")]
     checkins = skills.SKILLS.get("checkins")
-    if checkins and category in (None, "work"):
+    if checkins and only in (None, "work") and skip != "work":
         logs = checkins.history("work", days - 1)
         parts.append("Work check-in answers:\n"
                      + ("\n".join(f"  {r['date']}: {r['response']}" for r in logs) or "  (none)"))
@@ -186,31 +196,39 @@ def context(ctx: ToolContext, query: str) -> str:
     # One date per line: small models misread weekdays from a run-on list.
     days = "\n".join(f"  {(n + timedelta(days=d)).strftime('%A %Y-%m-%d')}" + (" (today)" if d == 0 else "")
                      for d in range(14))
-    work_day = store.is_work_day(n)
-    items = store.list_items(3, exclude_category=None if work_day else "work")
+    only, skip = _scope(ctx, None)
+    work_day = store.is_work_day(n) or only == "work"  # in the work channel, work is never hidden
+    items = store.list_items(3, only, exclude_category=skip or (None if work_day else "work"))
     shown = items[:10]
+    which = {"work": " work", None: ""}.get(only, "")
+    note = "" if work_day or skip else ", work hidden"
     lines = [f"Calendar for resolving dates (\"next Friday\", \"every Monday\"):\n{days}",
-             f"{config.owner().capitalize()}'s open items (overdue + next 3 days{'' if work_day else ', work hidden'})."
+             f"{config.owner().capitalize()}'s open{which} items (overdue + next 3 days{note})."
              f" None of these are done, and anything 'tomorrow' or 'in N days' hasn't happened yet:"]
     lines += ["  " + store.describe(i) for i in shown] or ["  (nothing)"]
     if len(items) > len(shown):
         lines.append(f"  (+{len(items) - len(shown)} more: use list_items)")
-    if not work_day:
+    if not work_day and not skip:
         lines.append("It's their day off: work items are hidden. Don't bring up work unless they ask; "
                      "if they do, use list_items with category 'work'.")
     return "\n".join(lines)
 
 
 # ---------- agenda / digest ----------
-def agenda(days: int, include_work: bool | None = None) -> str:
-    """Agenda text. Work items are hidden on non-work days unless include_work=True."""
+def agenda(days: int, include_work: bool | None = None, area: str = "") -> str:
+    """Agenda text. Work items are hidden on non-work days unless include_work=True.
+
+    area "work" shows only work items; "personal" leaves work out (it has its own channel)."""
     n = db.now()
+    only = "work" if area == "work" else None
     if include_work is None:
         include_work = store.is_work_day(n)
+    if area:
+        include_work = area == "work"
     today_end = db.fmt(n.replace(hour=23, minute=59))
     overdue, today, later, undated = [], [], [], []
-    hidden = 0 if include_work else len(store.list_items(days, category="work"))
-    for it in store.list_items(days, exclude_category=None if include_work else "work"):
+    hidden = 0 if include_work or area else len(store.list_items(days, category="work"))
+    for it in store.list_items(days, only, exclude_category=None if include_work else "work"):
         if not it["due_at"]:
             undated.append(it)
         elif it["due_at"] < db.fmt(n):
@@ -219,7 +237,8 @@ def agenda(days: int, include_work: bool | None = None) -> str:
             today.append(it)
         else:
             later.append(it)
-    parts = [f"📅 **{n.strftime('%A, %B %d')}**"]
+    title = {"work": " · 💼 work", "personal": " · 🏠 personal"}.get(area, "")
+    parts = [f"📅 **{n.strftime('%A, %B %d')}**{title}"]
     for label, group in (("⚠️ Overdue", overdue), ("Today", today),
                          (f"Next {days} days", later), ("No date", undated)):
         if group:
@@ -231,19 +250,25 @@ def agenda(days: int, include_work: bool | None = None) -> str:
     return "\n\n".join(parts)
 
 
+def _area(ctx, args: str = "") -> str:
+    """The agenda area for a command: the channel's, unless `all` was asked for or it's the main channel."""
+    area = getattr(ctx, "area", "") if areas.split() else ""
+    return "" if args.lower() == "all" or area == "main" else area
+
+
 @command("!agenda", "overdue + the next 3 days (`all` includes work on days off)")
 def _agenda_cmd(args: str, ctx) -> str:
-    return agenda(3, include_work=True if args.lower() == "all" else None)
+    return agenda(3, include_work=True if args.lower() == "all" else None, area=_area(ctx, args))
 
 
 @command("!digest", "the morning digest, now")
 def _digest_cmd(args: str, ctx) -> str:
-    return agenda(3)
+    return agenda(3, area=_area(ctx))
 
 
 @command("!week", "the next 7 days (`all` includes work on days off)")
 def _week_cmd(args: str, ctx) -> str:
-    return agenda(7, include_work=True if args.lower() == "all" else None)
+    return agenda(7, include_work=True if args.lower() == "all" else None, area=_area(ctx, args))
 
 
 @command("!sync", "sync Google Calendar now")
@@ -252,7 +277,7 @@ async def _sync_cmd(args: str, ctx) -> str:
         return "Google Calendar isn't set up (see README)."
     try:
         n = await gcal.sync()
-        return f"📆 Synced {n} events from Google Calendar.\n\n" + agenda(3)
+        return f"📆 Synced {n} events from Google Calendar.\n\n" + agenda(3, area=_area(ctx))
     except Exception as e:
         return f"⚠️ Sync failed: {e}"
 
@@ -281,11 +306,22 @@ async def on_tick():
             store.postpone_reminder(it, store.next_work_start())  # no work pings on days off
             continue
         when = f" at {db.pretty(it['due_at'])}" if it["due_at"] else ""
-        await app.notify(f"⏰ **Reminder:** {it['title']}{when}" + (f"\n{it['notes']}" if it["notes"] else ""))
+        await app.notify(f"⏰ **Reminder:** {it['title']}{when}" + (f"\n{it['notes']}" if it["notes"] else ""),
+                         areas.for_category(it["category"]))
         store.mark_reminded(it)
 
     n = db.now()
     today = n.strftime("%Y-%m-%d")
     if n.strftime("%H:%M") >= config.DIGEST_TIME and db.get_meta("last_digest") != today:
         db.set_meta("last_digest", today)
-        await app.notify("☀️ Good morning!\n" + agenda(3))
+        await digest()
+
+
+async def digest() -> None:
+    """The morning digest: one message, or with a work channel set, a work one there and the rest in personal."""
+    if not config.WORK_CHANNEL_ID:
+        await app.notify("☀️ Good morning!\n" + agenda(3), areas.resolve("personal"))
+        return
+    await app.notify("☀️ Good morning!\n" + agenda(3, area="personal"), areas.resolve("personal"))
+    if store.is_work_day() and store.list_items(3, category="work"):
+        await app.notify("💼 Today at work:\n" + agenda(3, area="work"), "work")

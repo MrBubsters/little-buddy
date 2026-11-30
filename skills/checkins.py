@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 import config
-from core import db
+from core import areas, db
 from core.app import app
 from core.skills import Forward, command
 from core.tools import ToolContext, tool
@@ -26,6 +26,7 @@ class Checkin:
     days: tuple[int, ...]
     prompt: str
     nag: str
+    area: str = "main"  # which channel asks (see core/areas.py)
 
 
 CHECKINS = [
@@ -39,6 +40,7 @@ CHECKINS = [
         prompt="📝 Time for your work update! What did you get done today?\n"
                "Reply to this message (or just tell me). `!skip` if you're off today.",
         nag="⏳ Still waiting on today's work update. What did you get done? (reply here, or `!skip`)",
+        area="work",
     ),
 ]
 BY_NAME = {c.name: c for c in CHECKINS}
@@ -205,5 +207,5 @@ def _worklog_cmd(args: str, ctx) -> str:
 async def on_tick():
     for c in CHECKINS:
         if due(c):
-            msg_id = await app.notify(message_for(c))
+            msg_id = await app.notify(message_for(c), areas.resolve(c.area))
             record_sent(c, msg_id or 0)

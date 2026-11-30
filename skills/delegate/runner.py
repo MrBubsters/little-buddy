@@ -66,7 +66,7 @@ async def tick() -> None:
                    f"may cost up to ${config.AGENT_MAX_BUDGET_USD:.2f}). Raise AGENT_MONTHLY_BUDGET_USD or wait.")
             store.update_run(run["id"], status="failed", finished_at=store.ts(), error=msg)
             store.update_task(task["id"], status="failed", summary=msg)
-            await app.notify(f"❌ Ticket #{task['id']} ({task['repository']}) not started. {msg}")
+            await app.notify(f"❌ Ticket #{task['id']} ({task['repository']}) not started. {msg}", "main")
             continue
         store.update_run(run["id"], status="running", started_at=store.ts())
         store.update_task(task["id"], status="running")
@@ -148,9 +148,9 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
                                                           objective=task["objective"]))
             store.update_task(task["id"], status="queued")
             await app.notify(f"⚠️ Ticket #{task['id']} ({task['repository']}) was interrupted: {o.text[:300].strip()}\n"
-                             f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.")
+                             f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.", "main")
             return
-    await app.notify(_report(store.get_task(task["id"]), o, live))
+    await app.notify(_report(store.get_task(task["id"]), o, live), "main")
 
 
 def _report(t: dict, o: claude_code.Outcome, live: dict) -> str:

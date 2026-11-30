@@ -8,7 +8,7 @@ import sys
 import discord
 
 import config
-from core import agent, api, scheduler, skills
+from core import agent, api, areas, scheduler, skills
 from core.app import app
 from core.skills import Forward
 from core.tools import ToolContext
@@ -22,9 +22,11 @@ bot = discord.Client(intents=intents)
 _started = False
 
 
-async def target() -> discord.abc.Messageable:
-    if config.CHANNEL_ID:
-        return bot.get_channel(config.CHANNEL_ID) or await bot.fetch_channel(config.CHANNEL_ID)
+async def target(area: str = "main") -> discord.abc.Messageable:
+    """Where an area's messages go: its channel, else the main channel, else your DMs."""
+    channel_id = areas.channel(areas.resolve(area))
+    if channel_id:
+        return bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
     user = bot.get_user(config.OWNER_ID) or await bot.fetch_user(config.OWNER_ID)
     return user.dm_channel or await user.create_dm()
 
@@ -36,9 +38,9 @@ async def send(dest: discord.abc.Messageable, text: str) -> discord.Message | No
     return last
 
 
-async def notify(text: str) -> int | None:
+async def notify(text: str, area: str = "main") -> int | None:
     """Unprompted message: @mention the owner so Discord sends a notification. Returns the message id."""
-    msg = await send(await target(), f"<@{config.OWNER_ID}> {text}")
+    msg = await send(await target(area), f"<@{config.OWNER_ID}> {text}")
     return msg.id if msg else None
 
 
@@ -46,6 +48,10 @@ async def notify(text: str) -> int | None:
 async def on_ready():
     global _started
     print(f"Logged in as {bot.user} — model {config.LLM_MODEL} via {config.LLM_PROVIDER} @ {config.LLM_BASE_URL}")
+    for a in areas.AREAS:
+        if areas.channel(a) or a == "main":
+            off = ", ".join(sorted(config.AREA_SKILLS_OFF[a])) or "none"
+            print(f"[areas] {a}: channel {areas.channel(a) or 'DMs'}, skills off: {off}")
     if _started:
         return  # on_ready fires again after reconnects
     _started = True
@@ -69,13 +75,15 @@ async def on_message(message: discord.Message):
     if message.author.bot or message.author.id != config.OWNER_ID:
         return
     is_dm = isinstance(message.channel, discord.DMChannel)
-    if not (is_dm or (config.CHANNEL_ID and message.channel.id == config.CHANNEL_ID)):
+    area = "main" if is_dm else areas.for_channel(message.channel.id)
+    if not area:
         return
     text = message.content.strip()
     if not text:
         return
-    ctx = ToolContext(conversation="main", speaker=message.author.display_name, is_owner=True,
-                      mode="text", frontend="discord")
+    # Each area has its own history and skills, so one channel's chat never fills another's prompt.
+    ctx = ToolContext(conversation=area, speaker=message.author.display_name, is_owner=True,
+                      mode="text", frontend="discord", area=area)
 
     try:
         result = await skills.run_command(text, ctx)
