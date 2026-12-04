@@ -207,6 +207,10 @@ if AGENT_MERGE_METHOD not in ("merge", "squash", "rebase"):
     AGENT_MERGE_METHOD = "merge"
 # Coding tickets get their own Discord thread (status updates, the result, follow-ups by replying there).
 AGENT_THREADS = _bool("AGENT_THREADS", "true")
+# Ticket threads are archived (hidden from the channel list, never deleted or locked: any reply reopens them)
+# a few minutes after their ticket is merged or closed, and after this many hours without activity once
+# nothing is waiting on you. A ticket whose PR is waiting for review stays open. 0 = only merged/closed.
+AGENT_THREAD_IDLE_HOURS = float(os.getenv("AGENT_THREAD_IDLE_HOURS", "24"))
 # Full worker output, diffs and test logs for every run are kept here, one folder per ticket and run.
 AGENT_ARTIFACTS = os.path.expanduser(os.getenv("AGENT_ARTIFACTS", os.path.join(_DATA, "artifacts")))
 # Seconds a ticket's verification command (e.g. pytest) may run when the assistant re-runs it after the worker.

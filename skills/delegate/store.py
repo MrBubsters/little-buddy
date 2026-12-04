@@ -58,6 +58,7 @@ db.add_column("agent_tasks", "issue", "INTEGER")       # GitHub issue the ticket
 db.add_column("agent_tasks", "pr_snapshot", "TEXT")    # last seen review / CI state of the PR (JSON)
 db.add_column("agent_tasks", "mode", "TEXT NOT NULL DEFAULT 'change'")  # change = code + PR · report = answer only
 db.add_column("agent_tasks", "pr_type", "TEXT")      # feat / fix / polish ...: the PR title's type when unsure
+db.add_column("agent_tasks", "thread_archived", "TEXT")  # when its thread was archived (NULL = open)
 db.add_column("agent_runs", "artifacts", "TEXT")       # folder with the full output, diff and test log
 db.add_column("agent_runs", "payload", "TEXT")         # structured result (JSON)
 
@@ -187,6 +188,17 @@ def task_for_thread(thread_id: int | None) -> dict | None:
     if not thread_id:
         return None
     return _row(db.conn.execute("SELECT * FROM agent_tasks WHERE thread_id=? ORDER BY id DESC", (int(thread_id),)))
+
+
+def set_thread_archived(task_id: int, archived: bool) -> None:
+    """Without touching updated_at: archiving is not activity."""
+    db.conn.execute("UPDATE agent_tasks SET thread_archived=? WHERE id=?", (ts() if archived else None, task_id))
+    db.conn.commit()
+
+
+def open_threads() -> list[dict]:
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM agent_tasks WHERE thread_id IS NOT NULL AND thread_archived IS NULL ORDER BY id")]
 
 
 def queue_depth() -> dict:

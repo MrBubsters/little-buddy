@@ -159,6 +159,12 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
   agent and makes `pytest` the acceptance check. Well-known test commands (pytest, npm test, cargo test,
   make test, …) are re-run by the assistant itself in the worktree, so the pass/fail in the report is observed,
   not claimed. Anything else is left to the agent's own report.
+- **Tidy threads.** A ticket's thread is archived (hidden from the channel list, never deleted or locked) a few
+  minutes after its PR is merged or the ticket is closed, and after `AGENT_THREAD_IDLE_HOURS` (24) without
+  activity once nothing waits on you. Threads of running tickets, PRs waiting for review and actions waiting for
+  your confirmation stay open. A closing note says why. Any reply in the thread, or news about its ticket,
+  reopens it. To archive by hand: say "archive this thread" in it, press **Archive thread** under a finished
+  result, `!archive <n>`, or `!archive all` for every finished or idle one.
 - **Structured result.** Each run stores `status`, `summary`, `files_changed`, `diff_stats`, `test_results`
   and `pr_url` (also in `GET /tickets/<n>`), and keeps its full output (`stream.jsonl`, `stderr.log`),
   `diff.patch`, `test.log` and `result.json` under `data/artifacts/ticket-<n>/run-<m>/` (`!artifacts <n>`).
@@ -177,6 +183,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | Setting | Meaning |
 |---|---|
 | `AGENT_THREADS` | A Discord thread per ticket (default on). |
+| `AGENT_THREAD_IDLE_HOURS` | Hours without activity before a finished ticket's thread is archived (0 = only merged/closed). |
 | `AGENT_ARTIFACTS` | Where run output, diffs and test logs are kept (default `data/artifacts`; empty = off). |
 | `AGENT_MERGE_METHOD` | `merge`, `squash` or `rebase` for a confirmed merge. |
 | `AGENT_VERIFY_TIMEOUT` | Seconds the assistant's own re-run of the test command may take. |
