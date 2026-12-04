@@ -576,10 +576,78 @@ class SpecTest(DelegateTest):
             out = run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ctx))
             self.assertIn("didn't name ticket", out)
             self.assertNotIn("pending", ctx.extra)
+        # A button under the ticket's result (bot.on_interaction) chooses it explicitly.
+        ctx = ToolContext(extra={"ticket_chosen": t["id"]})
+        self.assertTrue(run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ctx)).startswith(confirm.PREFIX))
+        ctx = ToolContext(extra={"ticket_chosen": t["id"], "user_text": "delete the Confirm test event"})
+        self.assertTrue(run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ctx)).startswith(confirm.PREFIX))
+        ctx = ToolContext(extra={"ticket_chosen": t["id"] + 1, "user_text": "delete the Confirm test event"})
+        self.assertIn("didn't name ticket", run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ctx)))
         for said in (f"discard ticket {t['id']}", f"throw away #{t['id']}", "close PR 7"):
             out = run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ToolContext(extra={"user_text": said})))
             self.assertTrue(out.startswith(confirm.PREFIX), (said, out))
         self.assertEqual(self.gh, [])
+
+    def test_a_question_is_answered_in_the_thread_without_a_pr(self):
+        said = "spin up a sonnet claude session to check whether there are PR guidelines in demo and report back"
+        out = run(REGISTRY.run("open_ticket", {"objective": "Check demo for PR guidelines and report back on them.",
+                                               "repository": "demo"}, ToolContext(extra={"user_text": said})))
+        self.assertIn("read-only question", out)
+        t = store.list_tasks()[0]
+        self.assertEqual(t["mode"], "report")
+        self.assertIn("Question #", self.threads[0][1])
+        run(drain())
+        t = store.get_task(t["id"])
+        # The fake worker's answer mentions a PR URL: a report about PRs must not become one.
+        self.assertEqual((t["status"], t["pr_url"], t["branch"]), ("completed", None, ""))
+        self.assertEqual(self.pr_bodies, [])
+        argv = calls()[0]["argv"]
+        denied = argv[argv.index("--disallowedTools") + 1:]
+        for name in ("Edit", "Write", "Bash(git push*)", "Bash(gh pr create*)"):
+            self.assertIn(name, denied)
+        self.assertIn("This is a QUESTION", argv[argv.index("--append-system-prompt") + 1])
+        final = [p for p in self.posts if p.get("thread") == 9001][-1]
+        self.assertIn("📋 Ticket", final["text"])
+        self.assertIn("answered", final["text"])
+        self.assertEqual(final.get("actions") or [], [])            # no merge / discard buttons
+        self.assertFalse(os.path.isdir(t["worktree"]))             # the read-only checkout is gone
+        repo_branches = subprocess.run(["git", "branch", "--list", "*check-demo*"], cwd=_repo,
+                                       capture_output=True, text=True).stdout
+        self.assertEqual(repo_branches.strip(), "")                # and no branch was left behind
+
+        # A follow-up question stays a question; "now fix it" turns it into a change with a PR.
+        self.assertNotIn("open a PR", run(delegate.thread_message(9001, "and what about the issue templates?",
+                                                                  ToolContext())))
+        run(drain())
+        self.assertEqual(store.get_task(t["id"])["mode"], "report")
+        out = run(delegate.thread_message(9001, "now fix it: add a PR template to demo", ToolContext()))
+        self.assertIn("open a PR", out)
+        run(drain())
+        t = store.get_task(t["id"])
+        self.assertEqual(t["mode"], "change")
+        self.assertTrue(t["branch"].startswith("agent/"))
+        self.assertEqual(t["status"], "awaiting_review")
+        argv = calls()[-1]["argv"]
+        self.assertNotIn("Edit", argv[argv.index("--disallowedTools") + 1:])
+        self.assertIn("--resume", argv)
+
+    def test_report_or_change_follows_what_was_asked(self):
+        cases = {
+            "check whether there are PR guidelines in each of the projects and report back": "report",
+            "investigate why the bot walks into walls": "report",
+            "what does the scheduler do when a job fails?": "report",
+            "find out which repos still use python 3.10": "report",
+            "review the little-buddy readme and polish it and remove the emojis": "change",
+            "fix the webhook retry bug in issue #18 and run pytest": "change",
+            "add a PR template to deck-helper": "change",
+        }
+        for said, want in cases.items():
+            self.assertEqual(runner.choose_mode(said, said, None), want, said)
+            self.assertEqual(runner.choose_mode(said, said, "report" if want == "change" else "change"), want, said)
+        # Both kinds of wording: the router's choice decides.
+        both = "investigate why the bot walks into walls and fix it"
+        self.assertEqual(runner.choose_mode(both, both, "change"), "change")
+        self.assertEqual(runner.choose_mode(both, both, "report"), "report")
 
     def test_thread_replies_drive_the_ticket(self):
         from core import confirm, router

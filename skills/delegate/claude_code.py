@@ -100,13 +100,25 @@ def _log(logs: dict, which: str, data: bytes) -> None:
             pass
 
 
-def command(*, model: str, budget_usd: float, system_prompt: str, resume: str | None) -> list[str]:
+# A report ticket only reads: these are refused by Claude Code itself, whatever the model decides.
+READ_ONLY_DENIED = ["Edit", "Write", "NotebookEdit", "MultiEdit", "Bash(git commit*)", "Bash(git push*)",
+                    "Bash(git add*)", "Bash(git checkout*)", "Bash(git switch*)", "Bash(git branch*)",
+                    "Bash(git merge*)", "Bash(git rebase*)", "Bash(git stash*)", "Bash(git tag*)",
+                    "Bash(gh pr create*)", "Bash(gh pr edit*)", "Bash(gh pr close*)", "Bash(gh pr comment*)",
+                    "Bash(gh pr review*)", "Bash(gh issue create*)", "Bash(gh issue edit*)", "Bash(gh issue close*)",
+                    "Bash(gh issue comment*)", "Bash(gh repo*)", "Bash(gh api*)", "Bash(rm *)", "Bash(mv *)"]
+
+
+def command(*, model: str, budget_usd: float, system_prompt: str, resume: str | None,
+            read_only: bool = False, add_dirs: list[str] | None = None) -> list[str]:
     args = [config.CLAUDE_PATH, "-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", config.AGENT_PERMISSION_MODE, "--max-budget-usd", f"{budget_usd:.2f}",
             "--model", model, "--append-system-prompt", system_prompt]
     if resume:
         args += ["--resume", resume]
-    return args + ["--disallowedTools", *DENIED]  # variadic: keep last
+    if add_dirs:
+        args += ["--add-dir", *add_dirs]
+    return args + ["--disallowedTools", *DENIED, *(READ_ONLY_DENIED if read_only else [])]  # variadic: keep last
 
 
 def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> str | None:
@@ -125,11 +137,12 @@ def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> s
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
               resume: str | None = None, key: int = 0, timeout_s: float | None = None,
               on_progress: Callable[[int, str], Awaitable[None] | None] | None = None,
-              log_dir: str | None = None) -> Outcome:
+              log_dir: str | None = None, read_only: bool = False, add_dirs: list[str] | None = None) -> Outcome:
     out = Outcome()
     logs = open_logs(log_dir)
     proc = await asyncio.create_subprocess_exec(
-        *command(model=model, budget_usd=budget_usd, system_prompt=system_prompt, resume=resume),
+        *command(model=model, budget_usd=budget_usd, system_prompt=system_prompt, resume=resume,
+                 read_only=read_only, add_dirs=add_dirs),
         cwd=cwd, env=environment(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=STREAM_LIMIT)
     PROCESSES[key] = proc

@@ -330,12 +330,18 @@ async def ping() -> dict:
     import time
     started = time.monotonic()
     try:
+        # A short-lived connection of its own: the probe must not queue behind (or share the fate of) the
+        # connection a long generation is using.
         p = provider()
         if isinstance(p, OllamaProvider):
-            loaded = {m.model for m in (await asyncio.wait_for(p.client.ps(), 5)).models}
+            from ollama import AsyncClient
+            probe = AsyncClient(host=p.base_url, timeout=5)
+            loaded = {m.model for m in (await asyncio.wait_for(probe.ps(), 5)).models}
             extra = {"loaded": config.LLM_MODEL in loaded or f"{config.LLM_MODEL}:latest" in loaded}
         elif isinstance(p, OpenAIProvider):
-            r = await asyncio.wait_for(p.client.get("/models"), 5)
+            import httpx
+            async with httpx.AsyncClient(base_url=p.base_url, headers=dict(p.client.headers), timeout=5) as probe:
+                r = await probe.get("/models")
             r.raise_for_status()
             extra = {}
         else:

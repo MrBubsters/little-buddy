@@ -27,21 +27,19 @@ TIERS = tuple(config.AGENT_TIERS)
 Worker = Literal[TIERS]  # type: ignore[valid-type]
 _TIER_LIST = ", ".join(f"{t}={m}" for t, (b, m) in config.AGENT_TIERS.items())
 
-GUIDE = f"""Coding tickets (code work handed to an agent that opens a PR; NOT planner items):
-- To get code written, fixed, investigated or reviewed, call open_ticket with a complete brief (what, where if known, \
-constraints, what done looks like). Never code yourself or guess the outcome.
-- repository: one of {', '.join(REPOS)} ONLY if {{owner}} named it or clearly means that project. Otherwise omit it: \
-the work starts as a NEW local project (give a short project_name). Never guess a repository.
-- worker: cheap = docs, summaries, small well-defined changes; standard = normal fixes and features; strong = only \
-when asked. A named model or provider means its tier ({_TIER_LIST}).
-- "ticket 3" = a ticket (ticket_status, continue_ticket, `!cancel 3`); "task 30" or an agenda item = a planner item. \
-Never change one because of the other.
-- Follow-ups and answers to an agent's questions go to continue_ticket, not a new ticket.
-- issue: the GitHub issue number when {{owner}} names one ("issue #18"). verify: the command that proves the work \
-("run pytest" -> 'pytest'), only if they named one.
-- merge_pr, close_pr and discard_ticket act on a ticket's pull request. They always ask {{owner}} to confirm first; \
-say it's waiting for their OK, never that it's merged.
-- Tell {{owner}} the ticket number and that `!cancel <n>` stops it; don't promise how long it takes."""
+GUIDE = f"""Coding tickets (work for a coding agent; NOT planner items). Never code yourself or guess the outcome.
+- open_ticket with a complete brief: what, where if known, constraints, what done looks like.
+- kind: report = {{owner}} wants an answer (check, find out, investigate, what/why/how): the agent only reads and \
+replies in Discord. change = code to change (fix, add, update, remove): the agent opens a PR.
+- repository: one of {', '.join(REPOS)} only if {{owner}} named or clearly means it; else omit it and give a short \
+project_name (a new local project). Never guess.
+- worker: cheap = docs, summaries, small changes; standard = normal work; strong = only when asked. A named model \
+means its tier ({_TIER_LIST}).
+- "ticket 3" is a ticket; "task 30" is a planner item. Never change one because of the other.
+- Follow-ups and answers to an agent's question: continue_ticket, not a new ticket.
+- issue / verify: only the issue number or test command {{owner}} named ("run pytest" -> 'pytest').
+- merge_pr, close_pr, discard_ticket always ask {{owner}} first: say it's waiting for their OK, never that it's done.
+- Give the ticket number and `!cancel <n>`; don't promise how long it takes."""
 
 
 def _enabled() -> bool:
@@ -99,8 +97,10 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
                       project_name: Annotated[str, "For a new project only: short kebab-case name."] = "",
                       issue: Annotated[int, "GitHub issue number, if the user named one."] = 0,
                       verify: Annotated[str, "Command that proves it works (e.g. 'pytest'), if the user named one."] = "",
+                      kind: Annotated[Literal["change", "report"], "report = answer only, no PR"] = "change",
                       ctx: ToolContext = None) -> str:
-    """Hand code work to a background agent: a PR in an existing repository, or a new local project."""
+    """Hand work to a background coding agent: code changes (a PR, or a new local project), or a read-only
+    report that answers a question about the code in Discord."""
     if len(objective.strip()) < 20:
         return "Error: the objective is too short to act on. Describe the problem or goal fully."
     said = str(ctx.extra.get("user_text") or "") if ctx and ctx.mode == "text" else ""
@@ -111,6 +111,15 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
         return err
     worker = pick_worker(worker, said)
     backend, model = config.AGENT_TIERS[worker]
+    mode = runner.choose_mode(said, objective, kind)
+    if mode == "report" and target.startswith(store.NEW):
+        if len(config.AGENT_REPOS) == 1 or not config.AGENT_REPOS:
+            target = next(iter(config.AGENT_REPOS), target)
+        else:  # a question about "all my projects": answer it from one checkout, the others are readable too
+            mentioned = [n for n in config.AGENT_REPOS if n.lower() in (said or objective).lower()]
+            target = (mentioned or list(config.AGENT_REPOS))[0]
+        if target.startswith(store.NEW):
+            return "Error: a report needs an existing repository to look at; none is configured."
     if said:  # an issue number or test command the user never mentioned was made up
         if issue and not re.search(rf"(?:#|issue\s*#?\s*){int(issue)}\b", said, re.I):
             issue = 0
@@ -121,8 +130,11 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
     if twin:
         return (f"Ticket #{twin['id']} already covers this ({twin['status'].replace('_', ' ')}); no second one was "
                 f"opened. `!ticket {twin['id']}` shows it.")
+    if mode == "report":
+        verify = ""  # nothing is changed, so there is nothing to verify
     t = store.create_task(objective, target, worker, backend, model, origin=ctx.frontend if ctx else "discord",
-                          origin_key=key or None, verify_cmd=verify.strip() or None, issue=int(issue or 0) or None)
+                          origin_key=key or None, verify_cmd=verify.strip() or None, issue=int(issue or 0) or None,
+                          mode=mode)
     db.audit("ticket:queued", {"ticket": t["id"], "repository": target, "tier": worker, "model": model,
                                "issue": t["issue"], "verify": t["verify_cmd"]}, objective[:500],
              conversation=ctx.conversation if ctx else "", actor=ctx.speaker if ctx else "")
@@ -130,6 +142,9 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
     where = f"a new project '{target[len(store.NEW):]}'" if target.startswith(store.NEW) else target
     extra = (f" Issue #{t['issue']}." if t["issue"] else "") + (f" Verify with `{t['verify_cmd']}`." if t["verify_cmd"] else "")
     thread = f" Updates are in its thread <#{t['thread_id']}>." if t.get("thread_id") else ""
+    if mode == "report":
+        return (f"Queued ticket #{t['id']}, a read-only question about {where} ({worker}: {model}). The agent will "
+                f"answer in Discord without changing any code or opening a PR. `!cancel {t['id']}` stops it.{thread}")
     return (f"Queued ticket #{t['id']} for {where} ({worker}: {model}).{extra} It starts within 30 seconds; "
             f"`!cancel {t['id']}` stops it. The result will be sent when it's done.{thread}")
 
@@ -180,11 +195,12 @@ def _pr_line(t: dict) -> str:
 
 def _asked_about(args: dict, ctx: ToolContext) -> dict | None:
     """The ticket a merge / close / discard names. In a typed or spoken request the user must have named it
-    (ticket or PR number), or be writing in its thread: a number the model picked on its own is refused."""
+    (ticket or PR number); writing in its thread or pressing its button (ctx.extra["ticket_chosen"]) also
+    counts. A number the model picked on its own is refused."""
     n = int(args.get("ticket") or 0)
     t = store.get_task(n)
     said = str(ctx.extra.get("user_text") or "") if ctx else ""
-    if said and ctx.extra.get("ticket_thread") != n:
+    if said and ctx.extra.get("ticket_chosen") != n:
         pr = re.search(r"/pull/(\d+)", (t or {}).get("pr_url") or "")
         numbers = "|".join([str(n)] + ([pr[1]] if pr else []))
         if not re.search(rf"(?:\b(?:ticket|pr|pull request|merge|discard)\s*(?:number\s*)?#?|#)\s*(?:{numbers})\b", said, re.I):
@@ -291,7 +307,7 @@ async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | N
     if not ctx.is_owner:
         return "Only the owner can direct a ticket."
     n, text = t["id"], text.strip()
-    ctx.extra["ticket_thread"] = n  # "merge it" here means this ticket
+    ctx.extra["ticket_chosen"] = n  # "merge it" here means this ticket
     intent = next((name for rx, name in _THREAD_INTENTS if rx.fullmatch(text)), None)
     ctx.extra.setdefault("user_text", text)
     if intent == "status":
@@ -435,8 +451,11 @@ async def _api_create(request: web.Request) -> web.Response:
         issue = int(data.get("issue") or 0) or None
     except (TypeError, ValueError):
         issue = None
+    mode = "report" if str(data.get("kind") or data.get("mode") or "").lower() == "report" else "change"
+    if mode == "report" and repository.startswith(store.NEW):
+        return web.json_response({"error": "a report needs an existing repository"}, status=400)
     t = store.create_task(objective, repository, worker, backend, model, origin="api", origin_key=key,
-                          verify_cmd=(data.get("verify") or "").strip() or None, issue=issue)
+                          verify_cmd=(data.get("verify") or "").strip() or None, issue=issue, mode=mode)
     db.audit("ticket:queued", {"ticket": t["id"], "repository": repository, "tier": worker, "model": model},
              objective[:500], actor="api")
     return web.json_response(_json_task(t), status=201)

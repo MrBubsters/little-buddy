@@ -135,6 +135,20 @@ python3 buddyctl.py continue 3 "Also handle lava"
 model and queues the ticket directly. Results are still announced on Discord. The API is plain HTTP with a
 bearer token: keep it on your LAN or behind an SSH tunnel.
 
+## Questions vs. changes
+
+A ticket is one of two kinds, decided by what you asked:
+
+- **Report** ("check whether…", "find out…", "investigate why…", "what does… do?", "report back"): the agent works
+  in a read-only checkout, may read your other configured repositories and GitHub, and its answer is posted in
+  the ticket's thread. Editing files, committing, pushing and opening PRs or issues are blocked (Claude Code
+  refuses those tools; for OpenCode it rests on the instructions, and any file it changed is reported and
+  discarded). No branch is created.
+- **Change** ("fix…", "add…", "update…", "remove…", "polish…"): the usual branch, commits and pull request.
+
+A reply like "now fix it" in a report's thread turns it into a change on the same session, which then opens a PR.
+Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
+
 ## Threads, results and PR actions
 
 - **A thread per ticket.** Opening a ticket starts a Discord thread named after it. `queued`, `running`, the

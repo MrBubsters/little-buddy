@@ -30,7 +30,10 @@ def command(*, model: str, cwd: str, resume: str | None) -> list[str]:
 
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
               resume: str | None = None, key: int = 0, timeout_s: float | None = None,
-              on_progress=None, log_dir: str | None = None) -> Outcome:
+              on_progress=None, log_dir: str | None = None, read_only: bool = False,
+              add_dirs: list[str] | None = None) -> Outcome:
+    # OpenCode has no per-run tool switches: read_only rests on the prompt here, and the result is checked
+    # afterwards (runner._collect reports any file the run changed). add_dirs are named in the prompt.
     out = Outcome()
     logs = open_logs(log_dir)
     proc = await asyncio.create_subprocess_exec(

@@ -50,6 +50,19 @@ Your final message is sent to {owner} as-is: a short summary (Discord markdown, 
 you built, how to run it, how you verified it, and what's still open."""
 
 
+REPORT_PROMPT = """You were started unattended by {owner}'s personal assistant from a message they sent on Discord. \
+They are away from the machine and will read your answer on their phone.
+This is a QUESTION, not a change request: find the answer and report it. You are in a read-only checkout of \
+"{repo}" ({path}).{others}
+Read code, docs, git history and GitHub (gh pr list/view, gh issue list/view, gh run list) as needed, and run \
+read-only commands. Do NOT edit or create files, commit, push, open or comment on pull requests or issues: \
+those are blocked, and nothing you write to disk is kept. If answering properly would need a code change, \
+say what change you recommend instead of making it; {owner} can then ask for it.
+If the question is impossible or too ambiguous, say what you need instead of guessing.
+Your final message IS the answer, sent to {owner} as-is: Discord markdown, lead with the direct answer, then the \
+supporting detail (files, links, numbers). Keep it under 3000 characters; be concrete, no preamble."""
+
+
 RETRY_MARK = "[auto-retry"
 RETRY_PROMPT = """{mark} {n}] The previous attempt was interrupted by a transient error ({error}); nothing you did is \
 lost. Check the worktree's current state (git status, git log, the files you changed), then continue from where it \
@@ -69,10 +82,15 @@ async def ensure_thread(task: dict) -> dict:
         return task
     where = task["repository"][len(store.NEW):] if store.is_new_project(task) else task["repository"]
     name = f"ticket-{task['id']} · {where} · {store.slug(task['objective'], 'work', words=5, skip_stopwords=True)}"
-    first = (f"🧵 **Ticket #{task['id']}** · {where} · {task['tier']} ({task['model']})\n> "
-             f"{' '.join(task['objective'].split())[:600]}\n"
-             f"-# Updates and the result land here. Reply in this thread to follow up, or say `status`, `merge`, "
-             f"`close pr`, `discard` or `cancel`.")
+    if store.is_report(task):
+        hint = ("-# A read-only question: the answer lands here, no code is changed. Reply in this thread with a "
+                "follow-up, or say `status` or `cancel`.")
+    else:
+        hint = ("-# Updates and the result land here. Reply in this thread to follow up, or say `status`, `merge`, "
+                "`close pr`, `discard` or `cancel`.")
+    kind = "Question" if store.is_report(task) else "Ticket"
+    first = (f"🧵 **{kind} #{task['id']}** · {where} · {task['tier']} ({task['model']})\n> "
+             f"{' '.join(task['objective'].split())[:600]}\n{hint}")
     thread_id = await app.thread(name[:95], first, "main")
     if thread_id:
         store.update_task(task["id"], thread_id=int(thread_id))
@@ -134,7 +152,15 @@ async def _work(task: dict, run: dict) -> claude_code.Outcome:
         path, branch, base = await (_new_project(task) if store.is_new_project(task) else _worktree(task))
         store.update_task(task["id"], worktree=path, branch=branch)
         task = store.get_task(task["id"])
-    if store.is_new_project(task):
+    read_only, add_dirs = store.is_report(task), None
+    if read_only:
+        others = {n: p for n, p in config.AGENT_REPOS.items() if n != task["repository"] and os.path.isdir(p)}
+        add_dirs = list(others.values()) or None
+        listing = ("\nThe owner's other projects, readable at these paths: "
+                   + ", ".join(f"{n} = {p}" for n, p in others.items()) + ".") if others else ""
+        system = REPORT_PROMPT.format(owner=config.owner(), repo=task["repository"], path=task["worktree"],
+                                      others=listing)
+    elif store.is_new_project(task):
         system = NEW_PROJECT_PROMPT.format(owner=config.owner(), path=task["worktree"])
     else:
         base = await _default_branch(config.AGENT_REPOS[task["repository"]])
@@ -153,7 +179,8 @@ async def _work(task: dict, run: dict) -> claude_code.Outcome:
     return await backend.run(
         prompt, task["worktree"], model=task["model"], budget_usd=config.AGENT_MAX_BUDGET_USD,
         system_prompt=system, resume=task["session_id"], key=task["id"],
-        timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, on_progress=progress, log_dir=artifacts_dir(task, run))
+        timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, on_progress=progress, log_dir=artifacts_dir(task, run),
+        read_only=read_only, add_dirs=add_dirs)
 
 
 def artifacts_dir(task: dict, run: dict) -> str | None:
@@ -237,6 +264,14 @@ async def _collect(task: dict, run: dict, o: claude_code.Outcome, status: str, p
                "cost_usd": o.cost_usd, "turns": o.turns, "tools": o.tools, "exit_code": o.exit_code,
                "error": o.error_kind, "session_id": o.session_id, "artifacts": folder}
     wt = task.get("worktree")
+    if wt and os.path.isdir(wt) and store.is_report(task):
+        touched = [x[3:] for x in (await _git(wt, "status", "--porcelain")).splitlines() if x.strip()]
+        payload["files_changed"], payload["diff_stats"] = touched[:50], "read-only report"
+        if touched:  # it was told not to; say so rather than let the edits vanish unnoticed
+            payload["diff_stats"] = f"read-only report, but {len(touched)} file(s) were changed and discarded"
+            if folder:
+                _write(folder, "diff.patch", await _git(wt, "diff"))
+        wt = None
     if wt and os.path.isdir(wt):
         try:
             if store.is_new_project(task):
@@ -269,8 +304,12 @@ async def _collect(task: dict, run: dict, o: claude_code.Outcome, status: str, p
 
 async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> None:
     task = store.get_task(task["id"])  # _work may have set the worktree and branch
-    # A new local project has no remote, so any PR link in the summary would be invented.
-    pr = None if store.is_new_project(task) else (store.pr_url(o.text) or task["pr_url"] or await _pr_for_branch(task))
+    # A new local project has no remote, so any PR link in the summary would be invented; a report may well
+    # mention PRs (it is often about them) without having opened one.
+    if store.is_new_project(task) or store.is_report(task):
+        pr = task["pr_url"]
+    else:
+        pr = store.pr_url(o.text) or task["pr_url"] or await _pr_for_branch(task)
     if not o.ok and o.error_kind == "error" and o.text and pr:
         # The worker did the job (a PR exists) but exited non-zero, e.g. after provider rate-limit retries.
         o.ok, o.error_kind = True, None
@@ -308,7 +347,15 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
                                 f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.")
             return
     task = store.get_task(task["id"])
+    if store.is_report(task) and status != "failed":
+        await _drop_report_checkout(task)  # nothing in it is kept; a follow-up checks it out again
     await _notify(task, _report(task, o, live, payload), actions=next_actions(task))
+
+
+async def _drop_report_checkout(task: dict) -> None:
+    repo = config.AGENT_REPOS.get(task["repository"])
+    if repo and task.get("worktree") and os.path.isdir(task["worktree"]):
+        await _git_ok(repo, "worktree", "remove", "--force", task["worktree"])
 
 
 def next_actions(t: dict) -> list[dict]:
@@ -317,18 +364,26 @@ def next_actions(t: dict) -> list[dict]:
         return [{"label": "Merge PR", "tool": "merge_pr", "args": {"ticket": t["id"]}, "style": "success"},
                 {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"},
                 {"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
-    if t["status"] in ("completed", "failed", "cancelled", "pr_closed") and not store.is_new_project(t) and t["worktree"]:
+    if (t["status"] in ("completed", "failed", "cancelled", "pr_closed") and not store.is_new_project(t)
+            and t["worktree"] and t.get("branch")):
         return [{"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
     return []
 
 
 def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = None) -> str:
-    done_word = (f"finished; the project is at `{t['worktree']}` (no remote yet)" if store.is_new_project(t) else
-                 f"finished without a PR. If it's asking something, answer with `!continue {t['id']} <answer>`")
+    report = store.is_report(t)
+    if report:
+        done_word = "answered"
+    elif store.is_new_project(t):
+        done_word = f"finished; the project is at `{t['worktree']}` (no remote yet)"
+    else:
+        done_word = f"finished without a PR. If it's asking something, answer with `!continue {t['id']} <answer>`"
     word = {"awaiting_review": "done, PR ready for review", "completed": done_word,
             "failed": "failed", "cancelled": "stopped"}[t["status"]]
-    head = f"{store.ICONS[t['status']]} Ticket #{t['id']} ({t['repository']}, {t['tier']}: {t['model']}) {word}"
-    body = o.text if len(o.text) <= 1500 else o.text[:1500] + "…"
+    icon = "📋" if report and t["status"] == "completed" else store.ICONS[t["status"]]
+    head = f"{icon} Ticket #{t['id']} ({t['repository']}, {t['tier']}: {t['model']}) {word}"
+    limit = 3500 if report else 1500  # a report is the answer itself; the message is split for Discord
+    body = o.text if len(o.text) <= limit else o.text[:limit] + "… (`!ticket {}` has the rest)".format(t["id"])
     lines = [head, body]
     if t["pr_url"] and t["pr_url"] not in body:
         lines.append(f"PR: {t['pr_url']}")
@@ -336,7 +391,9 @@ def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = 
         lines.append(o.error_hint)
     payload = payload or {}
     facts = []
-    if payload.get("diff_stats") and not store.is_new_project(t):
+    if report and payload.get("files_changed"):
+        facts.append(f"⚠ {payload['diff_stats']}")
+    elif payload.get("diff_stats") and not store.is_new_project(t) and not report:
         facts.append(f"{len(payload.get('files_changed') or [])} file(s): {payload['diff_stats']}")
     tests = payload.get("test_results")
     if tests and tests.get("ran"):
@@ -353,8 +410,14 @@ def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = 
     if o.denials:
         meta += f" · {o.denials} tool call(s) denied by permission mode {config.AGENT_PERMISSION_MODE}"
     lines.append(meta)
-    tail = ("`!close {id}` when you're done with it (the folder stays)" if store.is_new_project(t) else "`!close {id}` when merged")
-    lines.append(f"-# `!ticket {t['id']}` full result · `!continue {t['id']} <message>` follow up · " + tail.format(id=t["id"]))
+    if report:
+        lines.append("-# Reply here with a follow-up question, or ask for a change (\"now fix it\") and the agent "
+                     "will make it and open a PR.")
+    else:
+        tail = ("`!close {id}` when you're done with it (the folder stays)" if store.is_new_project(t)
+                else "`!close {id}` when merged")
+        lines.append(f"-# `!ticket {t['id']}` full result · `!continue {t['id']} <message>` follow up · "
+                     + tail.format(id=t["id"]))
     return "\n".join(x for x in lines if x)
 
 
@@ -369,10 +432,46 @@ def continue_task(task_id: int, message: str) -> str:
         return f"Error: ticket #{task_id} is {t['status']}; open a new ticket instead."
     if len(message.strip()) < 5:
         return "Error: say what the agent should do next."
+    switch = store.is_report(t) and wants_change(message) and not store.is_new_project(t)
+    if switch:  # "now fix it" after a report: same session and findings, now allowed to change code
+        store.update_task(task_id, mode="change")
+        message += ("\n\n(This is now a change request: you may edit files. When done, commit, push and open a pull "
+                    "request as your instructions say.)")
     store.add_run(task_id, message)
     store.update_task(task_id, status="queued")
     how = "resuming its earlier session" if t["session_id"] else "starting fresh in its worktree"
-    return f"Queued follow-up for ticket #{task_id} ({t['repository']}), {how}."
+    extra = " It will now make the change and open a PR." if switch else ""
+    return f"Queued follow-up for ticket #{task_id} ({t['repository']}), {how}.{extra}"
+
+
+# ---------- report or change ----------
+# What decides between a read-only answer and a code change is what the user asked for, not what the
+# router model guessed: clear wording on one side only wins; wording on both sides (or neither) leaves the
+# model's choice.
+_CHANGE = re.compile(
+    r"\b(fix|fixes|fixing|add|adding|implement|build|create|make (?:it|a|the|them)|write (?:a |the )?(?:test|code|"
+    r"function|script|feature|migration)|refactor|update|change|modify|remove|delete|rename|polish|clean ?up|"
+    r"migrate|upgrade|bump|port|rewrite|patch|replace|open (?:a )?(?:pr|pull request)|commit|edit|tweak|improve|"
+    r"optimi[sz]e|convert|move|split|merge (?:the|these)|set up|setup|configure|enable|disable|deploy)\b", re.I)
+_QUESTION = re.compile(
+    r"\b(report(?:s|ing)? (?:back|on|to me)|report\b(?! (?:generator|page|feature|endpoint|view|template))|tell me|"
+    r"let me know|find out|figure out|check (?:whether|if|what|which|how|for)|look into|investigate|explain|"
+    r"summari[sz]e|summary|overview|audit|assess|evaluate|compare|analy[sz]e|research|recommend|what (?:is|are|does|"
+    r"do|would|should)|why (?:is|are|does|do|did)|how (?:does|do|is|are|many|much|would)|is there|are there|does it|"
+    r"do we|which (?:files?|ones?|projects?|repos?)|list (?:the|all|every)|any (?:idea|thoughts))\b", re.I)
+
+
+def wants_change(text: str) -> bool:
+    return bool(_CHANGE.search(text or "")) and not _QUESTION.search(text or "")
+
+
+def choose_mode(said: str, objective: str, model_choice: str | None) -> str:
+    """'report' or 'change' for a new ticket."""
+    for text in (said, objective):
+        change, question = bool(_CHANGE.search(text or "")), bool(_QUESTION.search(text or ""))
+        if change != question:
+            return "change" if change else "report"
+    return "report" if model_choice == "report" else "change"
 
 
 async def cancel(task_id: int) -> str:
@@ -721,12 +820,19 @@ async def _worktree(task: dict) -> tuple[str, str, str]:
     if not repo or not os.path.isdir(os.path.join(repo, ".git")):
         raise RuntimeError(f"repository '{task['repository']}' is not a git checkout at {repo}")
     base = await _default_branch(repo)
-    branch = store.branch_name(task)
     path = os.path.join(config.AGENT_WORKTREES, task["repository"], f"task-{task['id']}")
     await _git_ok(repo, "fetch", "--quiet", "origin")  # best effort: offline or no remote still works
     start = f"origin/{base}" if await _git_ok(repo, "rev-parse", "--verify", "--quiet", f"origin/{base}") else base
     await _git_ok(repo, "worktree", "prune")
+    if store.is_report(task):  # a detached checkout: no branch to push, delete or forget about later
+        if not os.path.isdir(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            await _git(repo, "worktree", "add", "--detach", path, start)
+        return path, "", base
+    branch = store.branch_name(task)
     if not os.path.isdir(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         await _git(repo, "worktree", "add", "-B", branch, path, start)
+    elif not task.get("branch"):  # a report ticket turned into a change: give its checkout a branch
+        await _git(path, "checkout", "-B", branch)
     return path, branch, base

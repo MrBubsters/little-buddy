@@ -213,9 +213,13 @@ class AgentGuardTest(unittest.TestCase):
         db.add_message("user", "old question", "f")
         db.add_message("assistant", "I can't do that.", "f")
         db.set_meta("history_floor", str(db.conn.execute("SELECT MAX(id) FROM messages").fetchone()[0]))
-        db.add_message("user", "new question", "f")
-        self.assertEqual([m["content"] for m in db.recent_messages(10, "f")], ["new question"])
-        self.assertEqual(len(db.recent_messages(10, "f", floor=False)), 3)
+        try:
+            db.add_message("user", "new question", "f")
+            self.assertEqual([m["content"] for m in db.recent_messages(10, "f")], ["new question"])
+            self.assertEqual(len(db.recent_messages(10, "f", floor=False)), 3)
+        finally:  # other test modules share this database and restart message ids after clearing it
+            db.conn.execute("DELETE FROM meta WHERE key='history_floor'")
+            db.conn.commit()
 
 
 class ConfirmTest(unittest.TestCase):
@@ -527,6 +531,50 @@ class DiscordAdapterTest(unittest.TestCase):
             self.assertEqual(acts.children[0].custom_id, "lb:act:merge_pr:7")
             self.assertIsNone(self.bot.actions_view([]))
         run(go())
+
+    def test_action_button_runs_its_tool_through_the_confirmation(self):
+        """Pressing "Discard branch" under a ticket asks to confirm that ticket (it used to be refused as
+        "the user didn't name ticket #n")."""
+        seen = {}
+
+        def gated(ticket: int) -> str:
+            return "ran"
+        tool = build_tool(gated, name="button_test", writes=True,
+                          confirm=lambda a, c: seen.update(chosen=c.extra.get("ticket_chosen")) or "Sure?")
+        REGISTRY.add(tool)
+        sent, asked = [], []
+
+        class Msg:
+            content = ""
+
+        class Response:
+            async def defer(self):
+                pass
+
+        class Owner:
+            id, display_name = config.OWNER_ID, "Sam"
+
+        class Interaction:
+            type = self.bot.discord.InteractionType.component
+            data = {"custom_id": "lb:act:button_test:19"}
+            user, response, message, channel = Owner(), Response(), Msg(), object()
+
+        async def fake_send(dest, text, view=None):
+            sent.append(text)
+
+        async def fake_ask(dest, action):
+            asked.append(action)
+        real = (self.bot.send, self.bot.ask_confirmation)
+        self.bot.send, self.bot.ask_confirmation = fake_send, fake_ask
+        try:
+            reset()
+            run(self.bot.on_interaction(Interaction()))
+        finally:
+            self.bot.send, self.bot.ask_confirmation = real
+            REGISTRY.tools.pop("button_test", None)
+        self.assertEqual(seen["chosen"], 19)
+        self.assertEqual(sent, [])
+        self.assertEqual([a["tool"] for a in asked], ["button_test"])
 
 
 if __name__ == "__main__":

@@ -121,8 +121,9 @@ async def on_interaction(interaction: discord.Interaction):
             await interaction.message.edit(content=f"{content}\n{result}"[:2000], view=None)
         elif parts[1] == "act":
             tool, ref = parts[2], int(parts[3])
+            # The owner pressed this ticket's own button: they chose it (the confirmation still follows).
             ctx = ToolContext(conversation="main", area="main", speaker=actor, is_owner=True, frontend="discord",
-                              extra={"user_text": f"{tool} {ref}"})
+                              extra={"ticket_chosen": ref})
             result = await REGISTRY.run(tool, {"ticket": ref}, ctx)
             asked = ctx.extra.get("pending", [])
             if not asked:
