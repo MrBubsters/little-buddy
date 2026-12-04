@@ -57,6 +57,7 @@ db.add_column("agent_tasks", "verify_cmd", "TEXT")     # e.g. "pytest": proof th
 db.add_column("agent_tasks", "issue", "INTEGER")       # GitHub issue the ticket is about
 db.add_column("agent_tasks", "pr_snapshot", "TEXT")    # last seen review / CI state of the PR (JSON)
 db.add_column("agent_tasks", "mode", "TEXT NOT NULL DEFAULT 'change'")  # change = code + PR · report = answer only
+db.add_column("agent_tasks", "pr_type", "TEXT")      # feat / fix / polish ...: the PR title's type when unsure
 db.add_column("agent_runs", "artifacts", "TEXT")       # folder with the full output, diff and test log
 db.add_column("agent_runs", "payload", "TEXT")         # structured result (JSON)
 
@@ -109,16 +110,55 @@ def _row(cur) -> dict | None:
     return dict(r) if r else None
 
 
+# ---------- PR titles: <type>(<scope>): <summary>, as each repository's CONTRIBUTING.md says ----------
+PR_TYPES = ("feat", "fix", "polish", "docs", "refactor", "perf", "test", "style", "build", "ci", "chore", "revert")
+TITLE = re.compile(rf"^\s*({'|'.join(PR_TYPES)})(\([a-z0-9_./-]+\))?(!)?\s*:\s*(\S.*)$", re.I)
+POLISH = re.compile(r"\bpolish(?:es|ed|ing)?\b", re.I)
+# Checked in this order; the first that matches wins. Only a fallback: the agent, which has seen the diff,
+# picks the type, except that a request saying "polish" is always `polish`.
+_TYPE_HINTS = (
+    ("polish", POLISH),
+    ("fix", re.compile(r"\b(fix|fixes|fixing|bug|bugs|broken|crash\w*|error|errors|regression|fails?|failing|"
+                       r"doesn'?t work|not working|wrong)\b", re.I)),
+    ("perf", re.compile(r"\b(faster|speed up|performance|slow|latency|memory use|optimi[sz]e)\b", re.I)),
+    ("refactor", re.compile(r"\b(refactor\w*|restructure|reorgani[sz]e|split (?:up|into)|extract|rename)\b", re.I)),
+    ("docs", re.compile(r"\b(readme|docs|documentation|document|docstrings?|changelog|guide)\b", re.I)),
+    ("test", re.compile(r"\b(?:add|write|improve|increase)\s+(?:more\s+|missing\s+|unit\s+)*(?:tests?|test coverage)\b",
+                        re.I)),
+    ("build", re.compile(r"\b(dependenc(?:y|ies)|bump|upgrade|package\.json|requirements\.txt|lockfile)\b", re.I)),
+    ("ci", re.compile(r"\b(ci|github actions?|workflow file|pipeline)\b", re.I)),
+)
+
+
+def pr_type_for(text: str) -> str:
+    """The most likely PR type for a request ('feat' when nothing more specific fits)."""
+    return next((name for name, rx in _TYPE_HINTS if rx.search(text or "")), "feat")
+
+
+def conventional_title(title: str, fallback: str, polish: bool = False) -> str:
+    """A PR title in the `<type>(<scope>): <summary>` form. A title already in that form keeps the agent's type
+    (only its case is fixed), unless the request said polish; anything else gets `fallback` as its type."""
+    title = " ".join((title or "").split())
+    m = TITLE.match(title)
+    if m:
+        kind = "polish" if polish else m[1].lower()
+        return f"{kind}{(m[2] or '').lower()}{m[3] or ''}: {m[4]}"
+    summary = re.sub(r"^(?:\[[^\]]*\]|ticket\s*#?\d+\s*[:\-–]|#\d+\s*[:\-–])\s*", "", title, flags=re.I).rstrip(".")
+    if len(summary) > 1 and summary[0].isupper() and not summary[1].isupper():
+        summary = summary[0].lower() + summary[1:]  # "Add x" -> "add x"; "README ..." / "API ..." stay
+    return f"{'polish' if polish else fallback}: {summary or 'update'}"
+
+
 # ---------- tasks ----------
 def create_task(objective: str, repository: str, tier: str, backend: str, model: str, origin: str = "discord",
                 origin_key: str | None = None, verify_cmd: str | None = None, issue: int | None = None,
-                mode: str = "change") -> dict:
+                mode: str = "change", pr_type: str | None = None) -> dict:
     now = ts()
     cur = db.conn.execute(
         "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,origin_key,verify_cmd,issue,mode,"
-        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "pr_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (objective.strip(), repository, tier, backend, model, origin, origin_key, verify_cmd or None, issue or None,
-         "report" if mode == "report" else "change", now, now))
+         "report" if mode == "report" else "change", pr_type or pr_type_for(objective), now, now))
     task_id = cur.lastrowid
     db.conn.execute("INSERT INTO agent_runs(task_id,prompt,created_at) VALUES(?,?,?)", (task_id, objective.strip(), now))
     db.conn.commit()

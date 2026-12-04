@@ -91,6 +91,8 @@ class DelegateTest(unittest.TestCase):
 
         async def fake_ensure(task, pr):
             self.pr_bodies.append((task["id"], pr))
+        if not hasattr(DelegateTest, "real_ensure"):
+            DelegateTest.real_ensure = staticmethod(runner._ensure_pr_body)
         runner._ensure_pr_body = fake_ensure
         self.pr_states = {}  # url -> "OPEN" / "MERGED" / "CLOSED"; never ask the real GitHub
 
@@ -186,7 +188,7 @@ class DelegateTest(unittest.TestCase):
         self.assertIn("Bash(gh pr merge*)", call["argv"])
         system = call["argv"][call["argv"].index("--append-system-prompt") + 1]
         self.assertIn(f"## little-buddy ticket #{t['id']} · demo · standard (sonnet)", system)
-        self.assertIn("under 70 characters", system)
+        self.assertIn("`<type>(<scope>): <summary>`, 72 characters or fewer", system)
         self.assertEqual(self.pr_bodies, [(t["id"], "https://github.com/MrBubsters/demo/pull/7")])
         system_prompt = call["argv"][call["argv"].index("--append-system-prompt") + 1]
         self.assertIn("bug unrelated to the assigned task", system_prompt)
@@ -648,6 +650,67 @@ class SpecTest(DelegateTest):
         both = "investigate why the bot walks into walls and fix it"
         self.assertEqual(runner.choose_mode(both, both, "change"), "change")
         self.assertEqual(runner.choose_mode(both, both, "report"), "report")
+
+    def test_pr_titles_follow_the_guidelines(self):
+        hints = {
+            "polish the readme and remove the emojis": "polish",
+            "Review and polish the little-buddy README file, fix typos": "polish",
+            "fix the webhook retry bug in issue #18": "fix",
+            "the build is broken after the upgrade": "fix",
+            "add a dark mode toggle with tests": "feat",
+            "document the deploy steps in the README": "docs",
+            "split up the giant service module": "refactor",
+            "add more unit tests for the parser": "test",
+            "bump discord.js to the latest version": "build",
+            "make the dashboard load faster": "perf",
+        }
+        for text, want in hints.items():
+            self.assertEqual(store.pr_type_for(text), want, text)
+        title = store.conventional_title
+        self.assertEqual(title("feat(web): add a dark mode toggle", "fix"), "feat(web): add a dark mode toggle")
+        self.assertEqual(title("Fix(API)!: Drop v1", "feat"), "fix(api)!: Drop v1")
+        self.assertEqual(title("Polish the README and remove emojis.", "polish", polish=True),
+                         "polish: polish the README and remove emojis")
+        self.assertEqual(title("docs: remove emojis from the readme", "docs", polish=True),
+                         "polish: remove emojis from the readme")
+        self.assertEqual(title("Ticket #19: Add PR guidelines audit", "docs"), "docs: add PR guidelines audit")
+        self.assertEqual(title("README cleanup", "docs"), "docs: README cleanup")
+        self.assertEqual(title("[agent] Add retries", "feat"), "feat: add retries")
+
+    def test_ticket_prs_get_a_conventional_title(self):
+        said = "spin up a sonnet claude session to review the little-buddy readme and polish it and remove the emojis"
+        run(REGISTRY.run("open_ticket", {"objective": "Review the README, remove emojis and improve clarity.",
+                                         "repository": "demo"}, ToolContext(extra={"user_text": said})))
+        t = store.list_tasks()[0]
+        self.assertEqual(t["pr_type"], "polish")
+        self.assertIn("type MUST be `polish`", self._system_prompt_for(t))
+        edits = []
+
+        async def fake_gh(cwd, *args, timeout=30):
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"title": "docs: remove emojis from the README", "body": "Summary"})
+            edits.append(args)
+            return ""
+        real = runner._gh
+        runner._gh = fake_gh
+        try:
+            os.makedirs(os.path.join(_tmp, "wt-title"), exist_ok=True)
+            run(type(self).real_ensure({**t, "worktree": os.path.join(_tmp, "wt-title")}, "https://x/pull/1"))
+        finally:
+            runner._gh = real
+        args = edits[0]
+        self.assertEqual(args[args.index("--title") + 1], "polish: remove emojis from the README")
+        self.assertTrue(args[args.index("--body") + 1].startswith("## little-buddy ticket #"))
+        # Not a polish: the agent's own type stands.
+        run(REGISTRY.run("open_ticket", {"objective": OBJECTIVE, "repository": "demo"},
+                         ToolContext(extra={"user_text": "have an agent fix the pathfinding near water in demo"})))
+        self.assertEqual(store.list_tasks()[0]["pr_type"], "fix")
+        self.assertNotIn("MUST be", self._system_prompt_for(store.list_tasks()[0]))
+
+    def _system_prompt_for(self, t):
+        run(drain())
+        argv = calls()[-1]["argv"]
+        return argv[argv.index("--append-system-prompt") + 1]
 
     def test_thread_replies_drive_the_ticket(self):
         from core import confirm, router
