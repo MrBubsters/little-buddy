@@ -70,6 +70,36 @@ def environment() -> dict:
     return env
 
 
+def open_logs(log_dir: str | None) -> dict:
+    """Files the worker's complete stdout and stderr are copied to as they arrive ({} when not kept)."""
+    if not log_dir:
+        return {}
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        return {"out": open(os.path.join(log_dir, "stream.jsonl"), "ab"),
+                "err": open(os.path.join(log_dir, "stderr.log"), "ab")}
+    except OSError as e:
+        print(f"[delegate] can't keep run output in {log_dir}: {e!r}")
+        return {}
+
+
+def close_logs(logs: dict) -> None:
+    for f in logs.values():
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
+def _log(logs: dict, which: str, data: bytes) -> None:
+    f = logs.get(which)
+    if f:
+        try:
+            f.write(data)
+        except OSError:
+            pass
+
+
 def command(*, model: str, budget_usd: float, system_prompt: str, resume: str | None) -> list[str]:
     args = [config.CLAUDE_PATH, "-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", config.AGENT_PERMISSION_MODE, "--max-budget-usd", f"{budget_usd:.2f}",
@@ -94,8 +124,10 @@ def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> s
 
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
               resume: str | None = None, key: int = 0, timeout_s: float | None = None,
-              on_progress: Callable[[int, str], Awaitable[None] | None] | None = None) -> Outcome:
+              on_progress: Callable[[int, str], Awaitable[None] | None] | None = None,
+              log_dir: str | None = None) -> Outcome:
     out = Outcome()
+    logs = open_logs(log_dir)
     proc = await asyncio.create_subprocess_exec(
         *command(model=model, budget_usd=budget_usd, system_prompt=system_prompt, resume=resume),
         cwd=cwd, env=environment(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -111,10 +143,12 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
     async def read_err():
         while chunk := await proc.stderr.read(4096):
             stderr_chunks.append(chunk)
+            _log(logs, "err", chunk)
 
     async def read_out():
         nonlocal result
         async for raw in proc.stdout:
+            _log(logs, "out", raw)
             try:
                 ev = json.loads(raw)
             except ValueError:
@@ -152,6 +186,7 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
             await stop(key)
             await proc.wait()
         PROCESSES.pop(key, None)
+        close_logs(logs)
 
     out.exit_code = proc.returncode
     out.stderr = b"".join(stderr_chunks).decode(errors="replace")[-4000:]

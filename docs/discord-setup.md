@@ -52,6 +52,8 @@ Then:
    - **Send Messages**
    - **Read Message History**
    - **View Channels**
+   - **Create Public Threads** and **Send Messages in Threads** (each coding ticket gets its own thread;
+     without these the bot still works and posts ticket updates in the channel instead)
 4. Copy the **Generated URL** at the bottom, open it in your browser.
 5. Pick your server → **Continue** → **Authorize**.
 

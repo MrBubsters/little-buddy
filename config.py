@@ -33,16 +33,31 @@ PERSONAL_CHANNEL_ID = int(os.getenv("PERSONAL_CHANNEL_ID") or 0)
 # --- Language model -------------------------------------------------------------------------
 # Provider: "ollama" (default), or "openai" for any OpenAI-compatible server
 # (llama.cpp server, LM Studio, vLLM, a cloud API, ...). The OLLAMA_* names keep working.
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+# Model profiles. Each has its own endpoint and model name, so moving one to a second GPU (or another
+# machine) is a change of URL in .env and nothing else:
+#   router     the low-latency model that answers on Discord and picks tools   ROUTER_LLM_URL / ROUTER_LLM_MODEL
+#   summarizer side jobs (summaries, rewrites); empty = the router              SUMMARIZER_LLM_URL / SUMMARIZER_MODEL
+#   harness    a local coding model for delegated work; empty = the cloud tiers HARNESS_LLM_URL / HARNESS_MODEL
+# The older LLM_* and OLLAMA_* names keep working.
+ROUTER_LLM_URL = os.getenv("ROUTER_LLM_URL", "").strip()
+_provider_default = "openai" if ROUTER_LLM_URL.rstrip("/").endswith("/v1") else "ollama"
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", _provider_default).strip().lower()
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", OLLAMA_HOST if LLM_PROVIDER == "ollama" else "http://localhost:8080/v1")
+LLM_BASE_URL = ROUTER_LLM_URL or os.getenv("LLM_BASE_URL", OLLAMA_HOST if LLM_PROVIDER == "ollama" else "http://localhost:8080/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL") or os.getenv("OLLAMA_MODEL", "qwen3:8b")
+LLM_MODEL = (os.getenv("ROUTER_LLM_MODEL") or os.getenv("ROUTER_MODEL") or os.getenv("LLM_MODEL")
+             or os.getenv("OLLAMA_MODEL", "qwen3:8b"))
 # Smaller/faster model for side jobs (rewriting replies for speech, summaries). Empty = LLM_MODEL.
-LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "") or LLM_MODEL
+LLM_FAST_MODEL = os.getenv("SUMMARIZER_MODEL") or os.getenv("LLM_FAST_MODEL", "") or LLM_MODEL
+# Where the summarizer runs. Empty = the router's endpoint.
+SUMMARIZER_LLM_URL = os.getenv("SUMMARIZER_LLM_URL", "").strip()
+# A local coding model for the harness (an OpenCode provider/model id, e.g. "ollama/qwen3-coder:30b").
+# When set it becomes the worker tier "local"; its endpoint is configured in OpenCode (docs/delegation.md).
+HARNESS_MODEL = os.getenv("HARNESS_MODEL", "").strip()
+HARNESS_LLM_URL = os.getenv("HARNESS_LLM_URL", "").strip()
 # Context window in tokens. Everything the agent sees (tools, memories, history) is budgeted to fit,
 # so raising this on bigger hardware automatically gives it more memory and history.
-LLM_CONTEXT = int(os.getenv("LLM_CONTEXT") or os.getenv("OLLAMA_NUM_CTX", "6144"))
+LLM_CONTEXT = int(os.getenv("MAX_CONTEXT_TOKENS") or os.getenv("LLM_CONTEXT") or os.getenv("OLLAMA_NUM_CTX", "6144"))
 # Tokens kept free for the model's answer.
 LLM_REPLY_TOKENS = int(os.getenv("LLM_REPLY_TOKENS", "1024"))
 # How many model requests may run at once. 1 keeps VRAM flat; raise it if your server can batch.
@@ -50,7 +65,13 @@ LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "1"))
 # How many tool-use rounds one message may take (multi-step tasks need more).
 LLM_MAX_STEPS = int(os.getenv("LLM_MAX_STEPS", "8"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.4"))
-LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "300"))
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
+# A request that fails on a dropped connection, a server error or a tool call the model garbled is
+# sent again this many times before the user sees an error.
+LLM_RETRIES = int(os.getenv("LLM_RETRIES", "2"))
+# When the model says it did something but called no tool, it is asked once more for a strict JSON
+# decision (grammar-constrained on Ollama / llama.cpp), which small models follow far more reliably.
+LLM_STRUCTURED_FALLBACK = _bool("LLM_STRUCTURED_FALLBACK", "true")
 # How long Ollama keeps the model loaded in VRAM after a request ("-1" = forever).
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 _think = os.getenv("LLM_THINK", os.getenv("OLLAMA_THINK", "")).strip().lower()
@@ -79,6 +100,16 @@ SKILL_PATHS = [p for p in os.getenv("SKILL_PATHS", "").split(os.pathsep) if p.st
 # Upper bound on chat messages the model sees; the context budget usually trims earlier.
 HISTORY_MESSAGES = int(os.getenv("HISTORY_MESSAGES", "40"))
 DB_PATH = os.getenv("DB_PATH", os.path.join(_DATA, "jarofass.db"))
+
+# --- Guardrails ------------------------------------------------------------------------------
+# Messages per minute the assistant accepts before it tells you to slow down (0 = no limit).
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
+# How long a question like "merge this PR?" waits for your answer before it lapses.
+CONFIRM_TTL_MINUTES = int(os.getenv("CONFIRM_TTL_MINUTES", "1440"))
+# Extra Discord user ids allowed to talk to the bot as guests (comma-separated). They never get
+# owner-only tools. Empty = only OWNER_ID. ALLOWED_GUILD_ID, when set, drops messages from any other server.
+ALLOWED_USER_IDS = {int(x) for x in _list("ALLOWED_USER_IDS") if x.isdigit()}
+ALLOWED_GUILD_ID = int(os.getenv("ALLOWED_GUILD_ID") or 0)
 
 # --- Schedule / planner ---------------------------------------------------------------------
 TZ = ZoneInfo(os.getenv("TIMEZONE", "UTC"))
@@ -158,6 +189,8 @@ OPENCODE_PATH = os.getenv("OPENCODE_PATH", "") or _find("opencode")
 # or "opencode" (OpenCode; model as provider/model, e.g. openai/gpt-6-luna).
 AGENT_TIERS = _tiers(os.getenv("AGENT_TIERS", "standard=claude:sonnet,strong=claude:opus")) \
     or {"standard": ("claude", "sonnet")}
+if HARNESS_MODEL:
+    AGENT_TIERS.setdefault("local", ("opencode", HARNESS_MODEL))
 AGENT_DEFAULT_TIER = os.getenv("AGENT_DEFAULT_TIER", "") or ("standard" if "standard" in AGENT_TIERS else next(iter(AGENT_TIERS)))
 AGENT_MAX_BUDGET_USD = float(os.getenv("AGENT_MAX_BUDGET_USD", "5"))        # per run (--max-budget-usd)
 AGENT_MONTHLY_BUDGET_USD = float(os.getenv("AGENT_MONTHLY_BUDGET_USD", "50"))  # sum of recorded run costs
@@ -168,6 +201,18 @@ AGENT_TIMEOUT_MINUTES = int(os.getenv("AGENT_TIMEOUT_MINUTES", "45"))
 AGENT_AUTO_RETRIES = int(os.getenv("AGENT_AUTO_RETRIES", "1"))
 # How often (minutes) ticket PRs are checked on GitHub, so merged or closed PRs update their ticket. 0 = off.
 AGENT_PR_SYNC_MINUTES = float(os.getenv("AGENT_PR_SYNC_MINUTES", "10"))
+# How `merge` (after you confirm) merges a ticket's PR: merge | squash | rebase.
+AGENT_MERGE_METHOD = os.getenv("AGENT_MERGE_METHOD", "merge").strip().lower()
+if AGENT_MERGE_METHOD not in ("merge", "squash", "rebase"):
+    AGENT_MERGE_METHOD = "merge"
+# Coding tickets get their own Discord thread (status updates, the result, follow-ups by replying there).
+AGENT_THREADS = _bool("AGENT_THREADS", "true")
+# Full worker output, diffs and test logs for every run are kept here, one folder per ticket and run.
+AGENT_ARTIFACTS = os.path.expanduser(os.getenv("AGENT_ARTIFACTS", os.path.join(_DATA, "artifacts")))
+# Seconds a ticket's verification command (e.g. pytest) may run when the assistant re-runs it after the worker.
+AGENT_VERIFY_TIMEOUT = int(os.getenv("AGENT_VERIFY_TIMEOUT", "900"))
+# Secret for GitHub webhooks (POST /webhooks/github on the HTTP API). Empty = webhooks off; PRs are polled instead.
+GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 # Where per-task git worktrees are created (outside the repositories themselves).
 AGENT_WORKTREES = os.path.expanduser(os.getenv("AGENT_WORKTREES", "~/.cache/little-buddy/worktrees"))
 

@@ -12,7 +12,7 @@ from core.tools import ToolContext, tool
 GUIDE = """Scheduled jobs (things YOU do later, unprompted):
 - Use schedule_job when {owner} wants you to act later or repeatedly: check in about something, follow up, \
 send a recurring message, look something up on a schedule. Write the instruction as a note to your future \
-self with all the context needed, e.g. "Ask how the dentist appointment went; it was about the cracked molar."
+self with all the context needed (who, what, why), using only what {owner} told you.
 - For `at`, pass the user's own words ('friday 17:00', 'in 2 hours'); the tool works out the exact date.
 - For a simple "remind me to X at T", use add_item instead (it shows up on their agenda)."""
 

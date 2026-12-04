@@ -6,6 +6,7 @@ to authorize in the browser. That writes data/token.json (copy it to the server 
 """
 import asyncio
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -27,8 +28,46 @@ _service = None
 sync_lock = asyncio.Lock()
 
 
+# Connection health, so one expired authorization doesn't turn every "add an event" into an error or a
+# failed sync every few minutes: while it's down, events are kept locally and uploaded on reconnect.
+STATE = {"ok": True, "error": "", "fails": 0, "auth": False}
+
+
 def enabled() -> bool:
     return config.GCAL_ENABLED and os.path.exists(config.GCAL_TOKEN)
+
+
+def healthy() -> bool:
+    return enabled() and STATE["ok"]
+
+
+def mark_down(e: Exception) -> None:
+    global _service
+    text = f"{e.__class__.__name__}: {e}"
+    STATE.update(ok=False, error=text[:200], fails=STATE["fails"] + 1,
+                 auth=bool(re.search(r"invalid_grant|not authorized|RefreshError|unauthorized|invalid_client", text, re.I)))
+    _service = None  # rebuild the client (and re-read the token file) on the next attempt
+
+
+def mark_up() -> None:
+    STATE.update(ok=True, error="", fails=0, auth=False)
+
+
+def retry_minutes() -> float:
+    """Minutes to wait before the next sync attempt: the normal interval, backing off to an hour while down."""
+    if STATE["ok"]:
+        return config.GCAL_SYNC_MINUTES
+    return min(60, max(config.GCAL_SYNC_MINUTES, 5) * 2 ** min(STATE["fails"] - 1, 4))
+
+
+def down_note() -> str:
+    """One line for the digest/status while the calendar is unreachable ('' when fine or off)."""
+    if not enabled() or STATE["ok"]:
+        return ""
+    if STATE["auth"]:
+        return ("⚠️ Google Calendar is disconnected (its authorization expired). New events are kept here and "
+                "upload once it's reconnected: on the server run `.venv/bin/python -m skills.planner.gcal`.")
+    return f"⚠️ Google Calendar can't be reached right now ({STATE['error'][:80]}). Events are kept here and upload later."
 
 
 def _creds(interactive: bool = False):
@@ -40,14 +79,31 @@ def _creds(interactive: bool = False):
         creds = Credentials.from_authorized_user_file(config.GCAL_TOKEN, SCOPES)
     if creds and creds.valid:
         return creds
+    refreshed = False
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+            refreshed = True
+        except Exception as e:  # noqa: BLE001 - a revoked or expired grant: only signing in again helps
+            if not interactive or "invalid_grant" not in str(e):
+                raise
+            print("The saved Google authorization has expired or was revoked; signing in again.")
+    if refreshed:
+        pass
     elif interactive:
         from google_auth_oauthlib.flow import InstalledAppFlow
         flow = InstalledAppFlow.from_client_secrets_file(config.GCAL_CREDENTIALS, SCOPES)
-        creds = flow.run_local_server(port=0)
+        headless = not os.getenv("DISPLAY")
+        port = int(os.getenv("GCAL_AUTH_PORT") or (8085 if headless else 0))
+        if headless:
+            # No browser here: sign in from another machine, with this port forwarded so Google's
+            # redirect to http://localhost:<port>/ lands back on this server.
+            print(f"No browser on this machine. From your own computer run:\n"
+                  f"    ssh -L {port}:localhost:{port} <this server>\n"
+                  f"then open the link below in that computer's browser and sign in.\n")
+        creds = flow.run_local_server(port=port, open_browser=not headless, access_type="offline", prompt="consent")
     else:
-        raise RuntimeError("Google Calendar not authorized. Run: .venv\\Scripts\\python -m skills.planner.gcal")
+        raise RuntimeError("Google Calendar not authorized. Run: .venv/bin/python -m skills.planner.gcal")
     with open(config.GCAL_TOKEN, "w") as f:
         f.write(creds.to_json())
     return creds
@@ -193,8 +249,13 @@ async def push_unsynced() -> int:
 async def sync() -> int:
     """Push stranded local events, then pull events from Google. Returns number of events seen."""
     async with sync_lock:
-        await push_unsynced()
-        events = await asyncio.to_thread(fetch_events)
+        try:
+            await push_unsynced()
+            events = await asyncio.to_thread(fetch_events)
+        except Exception as e:
+            mark_down(e)
+            raise
+        mark_up()
         for ev in events:
             db.upsert_gcal(ev)
         db.conn.commit()

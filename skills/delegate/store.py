@@ -51,6 +51,13 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_task ON agent_runs(task_id, id);
 """)
 db.add_column("agent_tasks", "backend", "TEXT NOT NULL DEFAULT 'claude'")
 db.add_column("agent_tasks", "tier", "TEXT NOT NULL DEFAULT 'standard'")
+db.add_column("agent_tasks", "thread_id", "INTEGER")   # the Discord thread this ticket reports in
+db.add_column("agent_tasks", "origin_key", "TEXT")     # idempotency: the message that asked for it
+db.add_column("agent_tasks", "verify_cmd", "TEXT")     # e.g. "pytest": proof the work is done
+db.add_column("agent_tasks", "issue", "INTEGER")       # GitHub issue the ticket is about
+db.add_column("agent_tasks", "pr_snapshot", "TEXT")    # last seen review / CI state of the PR (JSON)
+db.add_column("agent_runs", "artifacts", "TEXT")       # folder with the full output, diff and test log
+db.add_column("agent_runs", "payload", "TEXT")         # structured result (JSON)
 
 _PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 NEW = "new:"  # repository prefix for tickets that start a new local project
@@ -97,15 +104,51 @@ def _row(cur) -> dict | None:
 
 
 # ---------- tasks ----------
-def create_task(objective: str, repository: str, tier: str, backend: str, model: str, origin: str = "discord") -> dict:
+def create_task(objective: str, repository: str, tier: str, backend: str, model: str, origin: str = "discord",
+                origin_key: str | None = None, verify_cmd: str | None = None, issue: int | None = None) -> dict:
     now = ts()
     cur = db.conn.execute(
-        "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?)", (objective.strip(), repository, tier, backend, model, origin, now, now))
+        "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,origin_key,verify_cmd,issue,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (objective.strip(), repository, tier, backend, model, origin, origin_key, verify_cmd or None, issue or None,
+         now, now))
     task_id = cur.lastrowid
     db.conn.execute("INSERT INTO agent_runs(task_id,prompt,created_at) VALUES(?,?,?)", (task_id, objective.strip(), now))
     db.conn.commit()
     return get_task(task_id)
+
+
+def _gist(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def find_duplicate(repository: str, objective: str, origin_key: str | None = None) -> dict | None:
+    """A ticket that is already queued or running for the same request: the same message delivered twice,
+    or the model calling open_ticket twice for one ask."""
+    if origin_key:
+        row = _row(db.conn.execute("SELECT * FROM agent_tasks WHERE origin_key=? AND repository=? ORDER BY id DESC",
+                                   (origin_key, repository)))
+        if row:
+            return row
+    for t in list_tasks(TASK_ACTIVE, 20):
+        if t["repository"] == repository and _gist(t["objective"]) == _gist(objective):
+            return t
+    return None
+
+
+def task_for_thread(thread_id: int | None) -> dict | None:
+    if not thread_id:
+        return None
+    return _row(db.conn.execute("SELECT * FROM agent_tasks WHERE thread_id=? ORDER BY id DESC", (int(thread_id),)))
+
+
+def queue_depth() -> dict:
+    """How much work is waiting or in progress (for /health)."""
+    rows = db.conn.execute("SELECT status, COUNT(*) AS n FROM agent_tasks WHERE status IN ('queued','running') "
+                           "GROUP BY status").fetchall()
+    out = {"queued": 0, "running": 0}
+    out.update({r["status"]: r["n"] for r in rows})
+    return out
 
 
 def get_task(task_id: int) -> dict | None:

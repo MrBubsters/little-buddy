@@ -33,6 +33,10 @@ The code comes from git, but **your data and secrets don't**. They're git-ignore
    pulled: `ollama pull <model>`.
 5. **Start the bot** and DM it `!agenda` to confirm your items came across.
 
+The database uses SQLite's write-ahead log: while the bot runs there are also `jarofass.db-wal` and
+`jarofass.db-shm` files. Stop the bot before copying (they are then folded into the main file), or copy all
+three together. `data/artifacts/` (coding-ticket logs) is optional to bring along.
+
 ## Keeping the old computer as a backup
 Copy `data/jarofass.db` somewhere safe occasionally (stop the bot first for a clean copy). It's a
 single file, and restoring it restores everything.

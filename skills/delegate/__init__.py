@@ -7,12 +7,16 @@ worktree -> when it finishes, the owner gets the summary and PR link on Discord.
 Off unless AGENT_REPOS names at least one repository (see docs/delegation.md). The same tasks are
 reachable over the HTTP API (core/api.py) for buddyctl.py on another machine.
 """
+import asyncio
+import hashlib
+import hmac
+import re
 from typing import Annotated, Literal
 
 from aiohttp import web
 
 import config
-from core import api
+from core import api, db
 from core.skills import command
 from core.tools import ToolContext, tool
 from skills.delegate import runner, store
@@ -33,6 +37,10 @@ when asked. A named model or provider means its tier ({_TIER_LIST}).
 - "ticket 3" = a ticket (ticket_status, continue_ticket, `!cancel 3`); "task 30" or an agenda item = a planner item. \
 Never change one because of the other.
 - Follow-ups and answers to an agent's questions go to continue_ticket, not a new ticket.
+- issue: the GitHub issue number when {{owner}} names one ("issue #18"). verify: the command that proves the work \
+("run pytest" -> 'pytest'), only if they named one.
+- merge_pr, close_pr and discard_ticket act on a ticket's pull request. They always ask {{owner}} to confirm first; \
+say it's waiting for their OK, never that it's merged.
 - Tell {{owner}} the ticket number and that `!cancel <n>` stops it; don't promise how long it takes."""
 
 
@@ -41,23 +49,89 @@ def _enabled() -> bool:
 
 
 # ---------- tools ----------
-@tool(writes=True, owner_only=True, enabled=_enabled)
-def open_ticket(objective: Annotated[str, "Complete brief: goal or problem, where to look, constraints, what done looks like."],
-                repository: Repository = None, worker: Worker = None,
-                project_name: Annotated[str, "For a new project only: short kebab-case name."] = "",
-                ctx: ToolContext = None) -> str:
+_GENERIC = {"openai", "claude", "anthropic", "google", "ollama", "local", "model", "gpt", "opencode", "latest"}
+
+
+def worker_named(said: str) -> str | None:
+    """The tier the user asked for by name ("a luna agent", "use opus", "the cheap worker"), if exactly one."""
+    low = (said or "").lower()
+    hits = set()
+    for tier, (backend, model) in config.AGENT_TIERS.items():
+        names = {n for n in re.split(r"[^a-z0-9.]+", model.lower()) if len(n) >= 4 and n not in _GENERIC}
+        if any(re.search(rf"\b{re.escape(n)}\b", low) for n in names) or \
+                re.search(rf"\b{re.escape(tier)}(?:est)?\s+(?:worker|agent|tier|model|one|session)\b", low) or \
+                re.search(rf"\b(?:use|with|on|via)\s+(?:the\s+|a\s+)?{re.escape(tier)}\b", low):
+            hits.add(tier)
+    return next(iter(hits)) if len(hits) == 1 else None
+
+
+def repo_named(said: str) -> str | None:
+    """The configured repository a message names ("little-buddy's PR template", "the deck helper"), if exactly one."""
+    flat = re.sub(r"[^a-z0-9]+", " ", (said or "").lower())
+    squashed = flat.replace(" ", "")
+    hits = [name for name in config.AGENT_REPOS
+            if re.search(rf"\b{re.escape(re.sub(r'[^a-z0-9]+', ' ', name.lower()).strip())}\b", flat)
+            or (len(name) >= 6 and re.sub(r"[^a-z0-9]", "", name.lower()) in squashed)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def pick_worker(worker: str | None, said: str) -> str:
+    """The tier a ticket runs on: what the user named, else the model's pick, and never "strong" unasked."""
+    named = worker_named(said)
+    if named:
+        return named
+    worker = worker if worker in config.AGENT_TIERS else config.AGENT_DEFAULT_TIER
+    if said and worker == "strong" and worker != config.AGENT_DEFAULT_TIER:
+        return config.AGENT_DEFAULT_TIER  # the expensive tier is only for when it was asked for
+    return worker
+
+
+_TICKET_ALIASES = {"repo": "repository", "project": "repository", "task": "objective", "brief": "objective",
+                   "description": "objective", "prompt": "objective", "model": "worker", "tier": "worker",
+                   "agent": "worker", "name": "project_name", "test": "verify", "tests": "verify",
+                   "testcommand": "verify", "verification": "verify", "issuenumber": "issue", "id": "ticket",
+                   "number": "ticket", "ticketid": "ticket", "text": "message", "instruction": "message"}
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, aliases=_TICKET_ALIASES)
+async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem, where to look, constraints, what done looks like."],
+                      repository: Repository = None, worker: Worker = None,
+                      project_name: Annotated[str, "For a new project only: short kebab-case name."] = "",
+                      issue: Annotated[int, "GitHub issue number, if the user named one."] = 0,
+                      verify: Annotated[str, "Command that proves it works (e.g. 'pytest'), if the user named one."] = "",
+                      ctx: ToolContext = None) -> str:
     """Hand code work to a background agent: a PR in an existing repository, or a new local project."""
     if len(objective.strip()) < 20:
         return "Error: the objective is too short to act on. Describe the problem or goal fully."
+    said = str(ctx.extra.get("user_text") or "") if ctx and ctx.mode == "text" else ""
+    if not repository and said:
+        repository = repo_named(said)  # they named the project, the model just didn't pass it on
     target, err = resolve_target(repository, project_name, objective)
     if err:
         return err
-    worker = worker if worker in config.AGENT_TIERS else config.AGENT_DEFAULT_TIER
+    worker = pick_worker(worker, said)
     backend, model = config.AGENT_TIERS[worker]
-    t = store.create_task(objective, target, worker, backend, model, origin=ctx.frontend if ctx else "discord")
+    if said:  # an issue number or test command the user never mentioned was made up
+        if issue and not re.search(rf"(?:#|issue\s*#?\s*){int(issue)}\b", said, re.I):
+            issue = 0
+        if verify and verify.split()[0].lower() not in said.lower():
+            verify = ""
+    key = str(ctx.extra.get("message_id") or "") if ctx else ""
+    twin = store.find_duplicate(target, objective, key or None)
+    if twin:
+        return (f"Ticket #{twin['id']} already covers this ({twin['status'].replace('_', ' ')}); no second one was "
+                f"opened. `!ticket {twin['id']}` shows it.")
+    t = store.create_task(objective, target, worker, backend, model, origin=ctx.frontend if ctx else "discord",
+                          origin_key=key or None, verify_cmd=verify.strip() or None, issue=int(issue or 0) or None)
+    db.audit("ticket:queued", {"ticket": t["id"], "repository": target, "tier": worker, "model": model,
+                               "issue": t["issue"], "verify": t["verify_cmd"]}, objective[:500],
+             conversation=ctx.conversation if ctx else "", actor=ctx.speaker if ctx else "")
+    t = await runner.ensure_thread(t)
     where = f"a new project '{target[len(store.NEW):]}'" if target.startswith(store.NEW) else target
-    return (f"Queued ticket #{t['id']} for {where} ({worker}: {model}). It starts within 30 seconds; "
-            f"`!cancel {t['id']}` stops it. The result will be sent when it's done.")
+    extra = (f" Issue #{t['issue']}." if t["issue"] else "") + (f" Verify with `{t['verify_cmd']}`." if t["verify_cmd"] else "")
+    thread = f" Updates are in its thread <#{t['thread_id']}>." if t.get("thread_id") else ""
+    return (f"Queued ticket #{t['id']} for {where} ({worker}: {model}).{extra} It starts within 30 seconds; "
+            f"`!cancel {t['id']}` stops it. The result will be sent when it's done.{thread}")
 
 
 def resolve_target(repository: str | None, project_name: str, objective: str) -> tuple[str, str | None]:
@@ -84,19 +158,79 @@ async def ticket_status(ticket: Annotated[int, "Ticket number; 0 = recent ticket
     return head + ("\n".join(store.describe(t, runner.LIVE.get(t["id"])) for t in tasks) or "No coding tickets yet.")
 
 
-@tool(writes=True, owner_only=True, enabled=_enabled)
+@tool(writes=True, owner_only=True, enabled=_enabled, aliases=_TICKET_ALIASES)
 def continue_ticket(ticket: int, message: Annotated[str, "Next instruction or answers, complete in itself."]) -> str:
     """Follow up on a finished ticket; its agent resumes with its context."""
     return runner.continue_task(ticket, message)
 
 
+def _pr_line(t: dict) -> str:
+    import json
+    try:
+        snap = json.loads(t.get("pr_snapshot") or "null") or {}
+    except ValueError:
+        snap = {}
+    bits = []
+    if snap.get("checks") in ("failing", "pending"):
+        bits.append(f"⚠ CI is {snap['checks']}")
+    if snap.get("review") == "CHANGES_REQUESTED":
+        bits.append("⚠ changes were requested in review")
+    return (" " + "; ".join(bits) + ".") if bits else ""
+
+
+def _confirm_merge(args: dict, ctx: ToolContext) -> str | None:
+    t = store.get_task(int(args.get("ticket") or 0))
+    if not t or not t["pr_url"] or t["status"] not in store.TASK_PR:
+        return None  # nothing to ask about: the call itself explains why
+    return (f"Merge {t['pr_url']} (ticket #{t['id']}, {t['repository']}) with a {config.AGENT_MERGE_METHOD} "
+            f"commit?{_pr_line(t)}")
+
+
+def _confirm_close(args: dict, ctx: ToolContext) -> str | None:
+    t = store.get_task(int(args.get("ticket") or 0))
+    if not t or not t["pr_url"] or t["status"] in ("merged", "closed", "pr_closed"):
+        return None
+    return f"Close {t['pr_url']} (ticket #{t['id']}, {t['repository']}) without merging?"
+
+
+def _confirm_discard(args: dict, ctx: ToolContext) -> str | None:
+    t = store.get_task(int(args.get("ticket") or 0))
+    if not t or t["status"] in store.TASK_ACTIVE or t["status"] in ("merged", "closed") or store.is_new_project(t):
+        return None
+    return (f"Discard ticket #{t['id']} ({t['repository']})? This closes its PR, deletes branch `{t['branch']}` and "
+            f"removes its worktree. The work is gone for good.")
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, confirm=_confirm_merge, aliases=_TICKET_ALIASES)
+async def merge_pr(ticket: int) -> str:
+    """Merge a ticket's pull request on GitHub (asks the owner to confirm first)."""
+    return await runner.merge(int(ticket))
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, confirm=_confirm_close, aliases=_TICKET_ALIASES)
+async def close_pr(ticket: int) -> str:
+    """Close a ticket's pull request without merging (asks the owner to confirm first)."""
+    return await runner.close_pr(int(ticket))
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, confirm=_confirm_discard, aliases=_TICKET_ALIASES)
+async def discard_ticket(ticket: int) -> str:
+    """Throw a ticket's work away: close its PR, delete its branch and worktree (asks the owner to confirm first)."""
+    return await runner.discard(int(ticket))
+
+
 def detail(t: dict) -> str:
     lines = [store.describe(t, runner.LIVE.get(t["id"]))]
+    live = runner.LIVE.get(t["id"])
+    if live and live.get("last"):
+        lines.append(f"  now: {live['last']}")
     for r in store.task_runs(t["id"]):
         when = (r["finished_at"] or r["started_at"] or r["created_at"])[5:16].replace("T", " ")
         extra = f" ${r['cost_usd']:.2f} · {r['turns']} turns" if r["cost_usd"] is not None else ""
         extra += f" · {r['error']}" if r["error"] else ""
         lines.append(f"  run #{r['id']} {r['status']} {when}{extra} — {r['prompt'][:60]}")
+        if r.get("artifacts"):
+            lines.append(f"    output, diff and test log: {r['artifacts']}")
     if t["summary"]:
         s = t["summary"]
         lines.append(s if len(s) <= 1500 else s[:1500] + "…")
@@ -112,6 +246,72 @@ def context(ctx: ToolContext, query: str) -> str | None:
         return None
     return "Coding tickets in progress (don't open a duplicate; these are not planner items):\n" + \
         "\n".join("  " + store.describe(t, runner.LIVE.get(t["id"])) for t in active)
+
+
+# ---------- a ticket's own thread: every message there is about that ticket ----------
+_THREAD_INTENTS = (
+    (re.compile(r"(?:what'?s?\s+(?:the\s+)?)?(?:status|progress|update|how(?:'s| is) it going|any (?:news|update)|"
+                r"where (?:are|is) (?:we|it|this)(?: at)?|is it done(?: yet)?|done yet)\W*", re.I), "status"),
+    (re.compile(r"(?:please\s+)?(?:merge|merge it|merge (?:the |this )?pr|ship it|lgtm|looks good(?:,? merge(?: it)?)?|"
+                r"approve(?:d)?(?: and merge)?)\W*", re.I), "merge"),
+    (re.compile(r"(?:please\s+)?(?:close|reject|decline)(?: (?:the|this))?(?: pr| pull request)\W*", re.I), "close"),
+    (re.compile(r"(?:please\s+)?(?:discard|scrap|throw (?:it|this) away|delete (?:the |this )?branch|bin it|"
+                r"drop (?:it|this))(?: (?:it|this|the branch|everything))?\W*", re.I), "discard"),
+    (re.compile(r"(?:please\s+)?(?:cancel|stop|abort|halt|kill)(?: (?:it|this|the run|the ticket))?\W*", re.I), "cancel"),
+)
+
+
+async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | None:
+    """Handle a message sent in a ticket's thread (None = not a ticket thread: treat it as normal chat).
+
+    Short commands ("status", "merge", "close pr", "discard", "cancel") act on the ticket; anything else is a
+    follow-up for the agent, which resumes on the same branch with its earlier context."""
+    if not _enabled():
+        return None
+    t = store.task_for_thread(thread_id)
+    if not t:
+        return None
+    if not ctx.is_owner:
+        return "Only the owner can direct a ticket."
+    n, text = t["id"], text.strip()
+    intent = next((name for rx, name in _THREAD_INTENTS if rx.fullmatch(text)), None)
+    ctx.extra.setdefault("user_text", text)
+    if intent == "status":
+        return await ticket_status(n)
+    if intent == "cancel":
+        return await runner.cancel(n)
+    if intent in ("merge", "close", "discard"):
+        from core.tools import REGISTRY
+        name = {"merge": "merge_pr", "close": "close_pr", "discard": "discard_ticket"}[intent]
+        return await REGISTRY.run(name, {"ticket": n}, ctx)
+    if t["status"] in store.TASK_ACTIVE:
+        return (f"⏳ Ticket #{n} is still {t['status']}, so I can't pass that on yet. Send it again when the run "
+                f"finishes, or say `cancel` to stop it.")
+    out = runner.continue_task(n, text)
+    db.audit("ticket:follow-up", {"ticket": n}, text[:500], ok=not out.startswith("Error"),
+             conversation=ctx.conversation, actor=ctx.speaker)
+    return out if out.startswith("Error") else f"▶️ {out} I'll report back here."
+
+
+_STATUS_ASK = re.compile(
+    r"(?:(?:hey|so|ok|okay|and)[\s,]+)*(?:how(?:'s| is| are)|what(?:'s| is)(?:\s+the)?(?:\s+(?:status|state|progress)\s+"
+    r"(?:of|on|with))?|(?:status|progress|update|news)(?:\s+(?:of|on|for))?|check(?:\s+on)?|any\s+(?:news|update|progress)"
+    r"\s+on|is)\s+(?:the\s+|my\s+)?(?:coding\s+)?ticket\s*#?(\d+)"
+    r"(?:\s+(?:doing|going|looking|coming along|done|finished|ready|status|yet|so far|at))*[\s?.!]*", re.I)
+_LIST_ASK = re.compile(r"(?:(?:show|list|what(?:'s| are))\s+)?(?:me\s+)?(?:all\s+)?(?:the\s+|my\s+)?(?:open\s+|recent\s+|coding\s+)*"
+                       r"tickets(?:\s+status)?[\s?.!]*", re.I)
+
+
+async def shortcut(text: str, ctx: ToolContext) -> str | None:
+    """"how's ticket 16 doing?" and "tickets?" are answered from the ledger, checked against GitHub first."""
+    if not _enabled() or not ctx.is_owner:
+        return None
+    m = _STATUS_ASK.fullmatch(text)
+    if m:
+        return await ticket_status(int(m[1]))
+    if _LIST_ASK.fullmatch(text):
+        return await ticket_status(0)
+    return None
 
 
 # ---------- commands ----------
@@ -151,6 +351,37 @@ async def _close_cmd(args: str, ctx) -> str:
     return await runner.close(_num(args)) if _num(args) else "Usage: `!close <number>`"
 
 
+async def _gated(name: str, args: str, ctx) -> str:
+    from core.tools import REGISTRY
+    if not _num(args):
+        return f"Usage: `!{name.split('_')[0]} <ticket number>`"
+    return await REGISTRY.run(name, {"ticket": _num(args)}, ctx)
+
+
+@command("!merge", "merge a ticket's PR (asks you to confirm): `!merge <n>`")
+async def _merge_cmd(args: str, ctx) -> str:
+    return await _gated("merge_pr", args, ctx)
+
+
+@command("!closepr", "close a ticket's PR without merging (asks you to confirm): `!closepr <n>`")
+async def _closepr_cmd(args: str, ctx) -> str:
+    return await _gated("close_pr", args, ctx)
+
+
+@command("!discard", "throw a ticket's branch and PR away (asks you to confirm): `!discard <n>`")
+async def _discard_cmd(args: str, ctx) -> str:
+    return await _gated("discard_ticket", args, ctx)
+
+
+@command("!artifacts", "where a ticket's full output, diff and test log are kept: `!artifacts <n>`")
+def _artifacts_cmd(args: str, ctx) -> str:
+    if not _num(args):
+        return "Usage: `!artifacts <ticket number>`"
+    runs = [r for r in store.task_runs(_num(args)) if r.get("artifacts")]
+    return "\n".join(f"run #{r['id']} ({r['status']}): `{r['artifacts']}`" for r in runs) or \
+        f"No saved output for ticket #{_num(args)}."
+
+
 def _num(s: str) -> int:
     try:
         return int(s.strip().lstrip("#").split()[0])
@@ -178,8 +409,19 @@ async def _api_create(request: web.Request) -> web.Response:
     if worker not in config.AGENT_TIERS:
         return web.json_response({"error": f"unknown worker; options: {', '.join(config.AGENT_TIERS)}"}, status=400)
     backend, model = config.AGENT_TIERS[worker]
-    return web.json_response(_json_task(store.create_task(objective, repository, worker, backend, model, origin="api")),
-                             status=201)
+    key = (request.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip() or None
+    twin = store.find_duplicate(repository, objective, key)
+    if twin:  # the same request sent twice: answer with the ticket that already exists
+        return web.json_response(_json_task(twin), status=200)
+    try:
+        issue = int(data.get("issue") or 0) or None
+    except (TypeError, ValueError):
+        issue = None
+    t = store.create_task(objective, repository, worker, backend, model, origin="api", origin_key=key,
+                          verify_cmd=(data.get("verify") or "").strip() or None, issue=issue)
+    db.audit("ticket:queued", {"ticket": t["id"], "repository": repository, "tier": worker, "model": model},
+             objective[:500], actor="api")
+    return web.json_response(_json_task(t), status=201)
 
 
 async def _api_list(request: web.Request) -> web.Response:
@@ -206,14 +448,53 @@ async def _api_cancel(request: web.Request) -> web.Response:
     return web.json_response({"message": msg}, status=400 if msg.startswith("Error") else 200)
 
 
+_HOOK_EVENTS = {"pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment",
+                "check_suite", "check_run", "status", "workflow_run"}
+
+
+async def _api_github_webhook(request: web.Request) -> web.Response:
+    """GitHub webhook: a PR review, comment, CI result or merge updates its ticket straight away
+    (instead of at the next poll). Authenticated by GitHub's HMAC signature, not the API token."""
+    secret = config.GITHUB_WEBHOOK_SECRET
+    if not secret:
+        return web.json_response({"error": "webhooks are off (set GITHUB_WEBHOOK_SECRET)"}, status=404)
+    body = await request.read()
+    want = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, request.headers.get("X-Hub-Signature-256", "")):
+        return web.json_response({"error": "bad signature"}, status=401)
+    event = request.headers.get("X-GitHub-Event", "")
+    if event == "ping":
+        return web.json_response({"ok": True, "pong": True})
+    if event not in _HOOK_EVENTS:
+        return web.json_response({"ok": True, "ignored": event})
+    db.audit("webhook:github", {"event": event, "delivery": request.headers.get("X-GitHub-Delivery", "")})
+    task = asyncio.create_task(runner.sync_prs())  # answer GitHub now; the check runs in the background
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return web.json_response({"ok": True, "event": event}, status=202)
+
+
+_background: set = set()
 ROUTES = [web.post("/tickets", _api_create), web.get("/tickets", _api_list), web.get("/tickets/{id}", _api_get),
-          web.post("/tickets/{id}/continue", _api_continue), web.post("/tickets/{id}/cancel", _api_cancel)]
+          web.post("/tickets/{id}/continue", _api_continue), web.post("/tickets/{id}/cancel", _api_cancel),
+          web.post("/webhooks/github", _api_github_webhook)]
 
 
 # ---------- hooks ----------
+def health() -> dict:
+    if not _enabled():
+        return {"ok": True, "summary": "off (no AGENT_REPOS)"}
+    depth = store.queue_depth()
+    spent = store.month_spend()
+    return {"ok": True, **depth, "month_spend_usd": round(spent, 2),
+            "summary": f"{depth['queued']} queued, {depth['running']} running, ${spent:.2f} of "
+                       f"${config.AGENT_MONTHLY_BUDGET_USD:.0f} spent this month"}
+
+
 async def on_start() -> None:
     runner.recover()
     api.add_routes(ROUTES)
+    api.PUBLIC.add("/webhooks/github")  # it checks GitHub's signature itself
 
 
 async def on_tick() -> None:

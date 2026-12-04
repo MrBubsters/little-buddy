@@ -179,6 +179,9 @@ These answer instantly without using the AI (`!help` lists them all, including o
 | `!status` | Model, backend, loaded skills, and how the context window is used |
 | `!skills` | Loaded skills and their tools |
 | `!reset` | Clear chat history (your items, memories and jobs are kept) |
+| `!health` | Discord connection, model latency, database, ticket queue, GPU memory |
+| `!pending` / `!confirm` / `!deny` | Actions waiting for your yes, and answering them without the buttons |
+| `!audit` | The last things the assistant changed, and what failed |
 | `!help` | Show help |
 
 ### Scheduled messages
@@ -206,6 +209,26 @@ reminders wait until the next work morning.
 📆 marks items synced with Google Calendar.
 
 ---
+
+### Guardrails
+A small local model makes small-model mistakes, so the code around it doesn't take its word for things:
+
+- **Confirmation first** for anything hard to undo or visible to others: merging or closing a PR, discarding
+  a ticket's branch, deleting or moving an event that lives in Google Calendar. You get **Confirm / Cancel**
+  buttons (they keep working after a restart); a plain "yes" / "no" or `!confirm` / `!deny` also works.
+- **Nothing is claimed that didn't happen.** Every change appears as a `-# ✔` receipt under the reply, written
+  by the code, not the model. If the model says "added!" without calling a tool, it is asked again with a strict
+  JSON schema; if it still does nothing, the reply says so.
+- **Forgiving input.** Times like "next friday at 7", "12/18 7pm", "tomorrow morning" or "Fri Dec 04 15:00" all
+  work; so do misspelled tool names, argument names and values from the model. "close 3" means the third line
+  of the list you were just shown (or item #3 when that's what is open); when both could be meant, it asks.
+- **Nothing invented.** A date, note, issue number or test command you didn't mention is dropped before saving.
+- **Exact shortcuts.** "list all tasks", "close 14 and 15", "tasks 3 and 5 are done", "delete that" and
+  "how's ticket 16?" are answered directly, instantly, without the model.
+- **Wrong channel is fine.** "add a task…" typed in the agents channel is filed in your personal (or work) list.
+- **Audit log.** Every change, confirmation and failure is recorded (`!audit`); the database runs in WAL mode.
+- **Rate limit and duplicates.** A flood of messages is slowed down; a message Discord delivers twice is
+  handled once; the same request repeated doesn't create a second item or ticket.
 
 ## Configuration
 All settings live in `.env`. Copy `.env.example`; every option is explained there. The essentials:

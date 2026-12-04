@@ -141,9 +141,10 @@ def history(name: str, days: int = 7) -> list[dict]:
 Name = Literal[tuple(BY_NAME)]
 
 GUIDE = """Check-ins:
-- A message starting with "[<something> logged]" is a check-in answer that's already saved. Compare it with \
-the open items: complete_item each one it says is finished, update_item notes for progress, and add_item new \
-tasks or deadlines it mentions. Then acknowledge it in one encouraging line.
+- A message starting with a marker like "[work update logged]" is a check-in answer that's already saved. Compare \
+it with the open items: complete_item each one it says is finished, update_item notes for progress, and add_item \
+new tasks or deadlines it mentions. Then acknowledge it in one encouraging line. Don't repeat the marker and don't \
+list the remaining tasks unless asked.
 - Use checkin_history to read back past check-in answers."""
 
 
@@ -176,11 +177,32 @@ def context(ctx: ToolContext, query: str) -> str | None:
 
 def preprocess(text: str, ctx: ToolContext, meta: dict) -> str:
     """A reply to a check-in message is logged directly."""
-    c = match_reply(meta["reply_to"]) if ctx.is_owner and meta.get("reply_to") else None
+    if not ctx.is_owner or text.startswith(("!", "[")):
+        return text
+    c = match_reply(meta["reply_to"]) if meta.get("reply_to") else None
+    if not c:
+        c = _plain_answer(text, ctx)
     if not c:
         return text
     complete(c, text)
     return f"[{c.label} logged] {text}"
+
+
+_NOT_AN_ANSWER = ("what", "when", "where", "who", "why", "how", "can", "could", "would", "will", "is", "are", "do",
+                  "does", "did", "list", "show", "add", "create", "remind", "schedule", "delete", "remove", "close",
+                  "open", "start", "cancel", "set", "make", "move", "update", "change", "rename", "tell", "give")
+
+
+def _plain_answer(text: str, ctx: ToolContext) -> Checkin | None:
+    """The check-in a plain message answers: one that was asked today in this very channel and is still
+    waiting, when the message reads as a statement of what was done rather than a question or a request."""
+    if not areas.split() or ctx.mode != "text":
+        return None
+    words = text.lower().split()
+    if len(words) < 3 or text.rstrip().endswith("?") or words[0].strip(",.!") in _NOT_AN_ANSWER:
+        return None
+    waiting = [c for c in CHECKINS if awaiting(c) and areas.resolve(c.area) == ctx.area and ctx.area != "main"]
+    return waiting[0] if len(waiting) == 1 else None
 
 
 @command("!update", "log today's work update: `!update <what you did>`")
