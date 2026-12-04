@@ -134,7 +134,7 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
         verify = ""  # nothing is changed, so there is nothing to verify
     t = store.create_task(objective, target, worker, backend, model, origin=ctx.frontend if ctx else "discord",
                           origin_key=key or None, verify_cmd=verify.strip() or None, issue=int(issue or 0) or None,
-                          mode=mode)
+                          mode=mode, pr_type=store.pr_type_for(f"{said}\n{objective}" if said else objective))
     db.audit("ticket:queued", {"ticket": t["id"], "repository": target, "tier": worker, "model": model,
                                "issue": t["issue"], "verify": t["verify_cmd"]}, objective[:500],
              conversation=ctx.conversation if ctx else "", actor=ctx.speaker if ctx else "")

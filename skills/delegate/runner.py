@@ -22,9 +22,11 @@ SYSTEM_PROMPT = """You were started unattended by {owner}'s personal assistant f
 They are away from the machine and will read your result on their phone.
 You are in a dedicated git worktree of the repository "{repo}" on branch {branch}, based on {base}. Work only here.
 When the work is done: run the project's tests if it has any, commit with a clear message, push the branch to origin \
-and open a pull request against {base} with `gh pr create`. Title: short and imperative, under 70 characters, \
-describing the change (not the ticket number). Body: start with exactly this block, then the sections Summary, \
-Changes and Verification:
+and open a pull request against {base} with `gh pr create`. Follow the repository's CONTRIBUTING.md if it has one. \
+Title: `<type>(<scope>): <summary>`, 72 characters or fewer: type is one of feat, fix, polish, docs, refactor, perf, \
+test, style, build, ci, chore, revert; the optional scope is the part of the code changed; the summary is \
+imperative and lowercase, describes the change, and has no ticket number or trailing period.{title_rule} \
+Body: start with exactly this block, then the sections Summary, Changes and Verification:
 {pr_header}
 Never merge, never force-push, never touch other branches.
 If the task is impossible, unsafe or too ambiguous, stop and say what you need instead of guessing. If a \
@@ -164,8 +166,10 @@ async def _work(task: dict, run: dict) -> claude_code.Outcome:
         system = NEW_PROJECT_PROMPT.format(owner=config.owner(), path=task["worktree"])
     else:
         base = await _default_branch(config.AGENT_REPOS[task["repository"]])
+        polish = task.get("pr_type") == "polish"
+        rule = " This request is a polish, so the type MUST be `polish`." if polish else ""
         system = SYSTEM_PROMPT.format(owner=config.owner(), repo=task["repository"], branch=task["branch"], base=base,
-                                      pr_header=store.pr_header(task))
+                                      pr_header=store.pr_header(task), title_rule=rule)
 
     def progress(n: int, last: str) -> None:
         LIVE.get(task["id"], {}).update(tools=n, last=last)
@@ -434,7 +438,7 @@ def continue_task(task_id: int, message: str) -> str:
         return "Error: say what the agent should do next."
     switch = store.is_report(t) and wants_change(message) and not store.is_new_project(t)
     if switch:  # "now fix it" after a report: same session and findings, now allowed to change code
-        store.update_task(task_id, mode="change")
+        store.update_task(task_id, mode="change", pr_type=store.pr_type_for(message))
         message += ("\n\n(This is now a change request: you may edit files. When done, commit, push and open a pull "
                     "request as your instructions say.)")
     store.add_run(task_id, message)
@@ -744,15 +748,28 @@ def merged_pr_body(task: dict, body: str | None) -> str | None:
 
 
 async def _ensure_pr_body(task: dict, pr: str) -> None:
-    """Every ticket PR starts with the same header, even when the agent wrote its own body."""
+    """Every ticket PR starts with the same header, even when the agent wrote its own body, and has a title in
+    the `<type>(<scope>): <summary>` form (a polish request always gets `polish`)."""
     if not task.get("worktree") or not os.path.isdir(task["worktree"]):
         return
-    body = await _gh(task["worktree"], "pr", "view", pr, "--json", "body", "--jq", ".body")
-    if body is None:
+    raw = await _gh(task["worktree"], "pr", "view", pr, "--json", "title,body")
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        data = None
+    if not data:
         return
-    new = merged_pr_body(task, body)
+    edits = []
+    new = merged_pr_body(task, data.get("body"))
     if new is not None:
-        await _gh(task["worktree"], "pr", "edit", pr, "--body", new)
+        edits += ["--body", new]
+    title = store.conventional_title(data.get("title") or "", task.get("pr_type") or "feat",
+                                     polish=task.get("pr_type") == "polish")
+    if title != data.get("title"):
+        edits += ["--title", title]
+        db.audit("ticket:pr-title", {"ticket": task["id"], "pr": pr}, f"{data.get('title')} -> {title}")
+    if edits:
+        await _gh(task["worktree"], "pr", "edit", pr, *edits)
 
 
 async def _pr_for_branch(task: dict) -> str | None:
