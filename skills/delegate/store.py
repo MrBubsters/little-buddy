@@ -56,6 +56,7 @@ db.add_column("agent_tasks", "origin_key", "TEXT")     # idempotency: the messag
 db.add_column("agent_tasks", "verify_cmd", "TEXT")     # e.g. "pytest": proof the work is done
 db.add_column("agent_tasks", "issue", "INTEGER")       # GitHub issue the ticket is about
 db.add_column("agent_tasks", "pr_snapshot", "TEXT")    # last seen review / CI state of the PR (JSON)
+db.add_column("agent_tasks", "mode", "TEXT NOT NULL DEFAULT 'change'")  # change = code + PR · report = answer only
 db.add_column("agent_runs", "artifacts", "TEXT")       # folder with the full output, diff and test log
 db.add_column("agent_runs", "payload", "TEXT")         # structured result (JSON)
 
@@ -65,6 +66,11 @@ NEW = "new:"  # repository prefix for tickets that start a new local project
 
 def is_new_project(t: dict) -> bool:
     return str(t.get("repository", "")).startswith(NEW)
+
+
+def is_report(t: dict) -> bool:
+    """A read-only ticket: the agent looks things up and answers in Discord; no edits, commits or PR."""
+    return t.get("mode") == "report"
 
 
 _STOPWORDS = {"a", "an", "the", "to", "for", "of", "in", "on", "and", "or", "with", "this", "that", "it", "is",
@@ -105,13 +111,14 @@ def _row(cur) -> dict | None:
 
 # ---------- tasks ----------
 def create_task(objective: str, repository: str, tier: str, backend: str, model: str, origin: str = "discord",
-                origin_key: str | None = None, verify_cmd: str | None = None, issue: int | None = None) -> dict:
+                origin_key: str | None = None, verify_cmd: str | None = None, issue: int | None = None,
+                mode: str = "change") -> dict:
     now = ts()
     cur = db.conn.execute(
-        "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,origin_key,verify_cmd,issue,"
-        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,origin_key,verify_cmd,issue,mode,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (objective.strip(), repository, tier, backend, model, origin, origin_key, verify_cmd or None, issue or None,
-         now, now))
+         "report" if mode == "report" else "change", now, now))
     task_id = cur.lastrowid
     db.conn.execute("INSERT INTO agent_runs(task_id,prompt,created_at) VALUES(?,?,?)", (task_id, objective.strip(), now))
     db.conn.commit()
@@ -239,4 +246,6 @@ def describe(t: dict, live: dict | None = None) -> str:
         bits.append(t["pr_url"])
     if t["cost_usd"]:
         bits.append(f"${t['cost_usd']:.2f}")
-    return f"{icon} ticket #{t['id']} {t['repository']} ({t['tier']}: {t['model']}) {' · '.join(bits)} — {t['objective'][:70]}"
+    kind = " report" if is_report(t) else ""
+    return (f"{icon} ticket #{t['id']}{kind} {t['repository']} ({t['tier']}: {t['model']}) {' · '.join(bits)} — "
+            f"{t['objective'][:70]}")
