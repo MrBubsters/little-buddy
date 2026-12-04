@@ -89,3 +89,26 @@ Implement this only if the compatibility endpoint is missing a required feature,
 - [xAI Chat Completions](https://docs.x.ai/docs/guides/chat-completions)
 - [xAI function calling](https://docs.x.ai/docs/guides/function-calling)
 - [Gemini API OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai)
+
+## Model profiles (second GPU)
+
+Three roles can each point at their own server, so adding a GPU means changing URLs only:
+
+| Role | Settings | Used for |
+|---|---|---|
+| Router | `ROUTER_LLM_URL`, `ROUTER_LLM_MODEL` (or `ROUTER_MODEL`), `MAX_CONTEXT_TOKENS` | Answering on Discord, choosing tools |
+| Summarizer | `SUMMARIZER_LLM_URL`, `SUMMARIZER_MODEL` | Summaries and rewrites in the background |
+| Harness | `HARNESS_LLM_URL`, `HARNESS_MODEL` | A local coding model for tickets (worker tier `local`) |
+
+Example with two Ollama servers, one pinned to each card (`CUDA_VISIBLE_DEVICES=0` / `=1`):
+
+```
+ROUTER_LLM_URL=http://localhost:11434
+ROUTER_LLM_MODEL=qwen3:8b
+SUMMARIZER_LLM_URL=http://localhost:11435
+SUMMARIZER_MODEL=qwen3:14b
+```
+
+Unset roles fall back to the router, and the older names (`OLLAMA_HOST`, `OLLAMA_MODEL`, `OLLAMA_NUM_CTX`,
+`LLM_BASE_URL`, `LLM_FAST_MODEL`) keep working. `!health` and `GET /health` show the router's latency and
+the GPU's memory use.

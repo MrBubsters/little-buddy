@@ -2,7 +2,8 @@
 
 Off unless API_TOKEN is set. Every request needs `Authorization: Bearer <API_TOKEN>`.
 
-    GET  /health            -> {"ok": true, "model": "...", "skills": [...]}
+    GET  /health            -> {"ok": bool, "checks": {...}}: Discord gateway, model endpoint latency, database,
+                               ticket queue depth, calendar, GPU. Status 503 when a critical one is down.
     POST /ask {"text": ..}  -> {"reply": ..}   the message goes through the assistant like a Discord DM
 
 Skills add their own routes with `api.add_routes([...])` from on_start (the delegate skill adds /tasks).
@@ -12,12 +13,12 @@ import hmac
 from aiohttp import web
 
 import config
-from core import agent, skills
-from core.skills import Forward
+from core import health, router
 from core.tools import ToolContext
 
 _routes: dict[tuple[str, str], web.RouteDef] = {}
 _runner: web.AppRunner | None = None
+PUBLIC: set[str] = set()   # paths that do their own authentication (a webhook checking its signature)
 
 
 def add_routes(routes: list[web.RouteDef]) -> None:
@@ -25,17 +26,28 @@ def add_routes(routes: list[web.RouteDef]) -> None:
         _routes[(r.method, r.path)] = r
 
 
-@web.middleware
-async def _auth(request: web.Request, handler):
+def _authorized(request: web.Request) -> bool:
     header = request.headers.get("Authorization", "")
     token = header[7:] if header.startswith("Bearer ") else ""
-    if not config.API_TOKEN or not hmac.compare_digest(token, config.API_TOKEN):
+    return bool(config.API_TOKEN) and hmac.compare_digest(token, config.API_TOKEN)
+
+
+@web.middleware
+async def _auth(request: web.Request, handler):
+    if request.path not in PUBLIC and not _authorized(request):
         return web.json_response({"error": "unauthorized"}, status=401)
-    return await handler(request)
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except (ValueError, KeyError, TypeError) as e:  # bad JSON, a non-numeric id, a missing field
+        return web.json_response({"error": f"bad request: {e.__class__.__name__}: {e}"[:300]}, status=400)
 
 
 async def _health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "model": config.LLM_MODEL, "skills": list(skills.SKILLS)})
+    report = await health.check()
+    status = 200 if report["ok"] else 503
+    return web.json_response({**report, "model": config.LLM_MODEL}, status=status)
 
 
 async def _ask(request: web.Request) -> web.Response:
@@ -44,16 +56,10 @@ async def _ask(request: web.Request) -> web.Response:
     if not text:
         return web.json_response({"error": "text is required"}, status=400)
     ctx = ToolContext(conversation=data.get("conversation") or "main", frontend="api", speaker=config.owner())
-    result = await skills.run_command(text, ctx)
-    if isinstance(result, str):
-        return web.json_response({"reply": result})
-    if isinstance(result, Forward):
-        text = result.text
-    elif text.startswith("!") and result is None and text.split()[0].lower() in skills.COMMANDS:
-        return web.json_response({"reply": ""})
-    for _, fn in skills.hooks("preprocess"):
-        text = fn(text, ctx, {"reply_to": None})
-    return web.json_response({"reply": await agent.chat(text, ctx)})
+    reply = await router.handle(text, ctx, {"reply_to": None}) or ""
+    asked = router.pending_text(ctx)
+    return web.json_response({"reply": (reply + "\n" + asked).strip() if asked else reply,
+                              "pending": [{"id": a["id"], "summary": a["summary"]} for a in ctx.extra.get("pending", [])]})
 
 
 def make_app() -> web.Application:

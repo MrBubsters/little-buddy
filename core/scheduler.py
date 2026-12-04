@@ -94,9 +94,10 @@ async def run_job(j: dict) -> str:
                    f"If it turns out nothing is worth telling them, reply with exactly SKIP.]")
     ctx = ToolContext(mode="scheduled", conversation=area, area=area)
     reply = await agent.chat(instruction, ctx)
-    if reply.strip().upper().startswith("SKIP"):
+    asked = ctx.extra.get("pending", [])
+    if reply.strip().upper().startswith("SKIP") and not asked:
         return "skipped"
-    await app.notify(reply, area)
+    await app.notify(reply, area, confirmations=asked or None)
     return "sent"
 
 

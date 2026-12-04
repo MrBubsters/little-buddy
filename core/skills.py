@@ -10,6 +10,10 @@ Everything in a skill is optional:
     def preprocess(text, ctx, meta) -> str: ...  # rewrite an incoming message before the agent sees it
     async def on_start(): ...                     # once, after the front-end connects
     async def on_tick(): ...                      # every ~30 s (reminders, polling, ...)
+    def health() -> dict: ...                     # {"ok": bool, "summary": "..."} for /health and !health
+    def shortcut(text, ctx) -> str | None: ...    # answer an unmistakable message directly, without the model
+    def reroute(text, ctx) -> str | None: ...     # the area that should handle a message sent in the wrong channel
+    async def thread_message(thread_id, text, ctx) -> str | None: ...   # a message in a thread the skill owns
 
 Turn skills off with SKILLS_DISABLED=name1,name2. A skill that fails to load is skipped with a
 log line, so one broken plug-in doesn't take the assistant down.
@@ -74,6 +78,13 @@ async def run_command(text: str, ctx: ToolContext):
     return result
 
 
+def closest_command(name: str) -> str | None:
+    """The command a mistyped one probably meant ('!tikets' -> '!tickets'), if there's exactly one candidate."""
+    import difflib
+    close = difflib.get_close_matches(name.lower(), list(COMMANDS), n=2, cutoff=0.75)
+    return close[0] if len(close) == 1 or (close and close[0][1:].startswith(name.lower()[1:])) else None
+
+
 def _discover() -> list[tuple[str, Path]]:
     found = []
     for base in [SKILLS_DIR, *map(Path, config.SKILL_PATHS)]:
@@ -129,7 +140,7 @@ def hooks(attr: str):
     """(skill name, hook) for every loaded skill that defines `attr`."""
     for name, mod in SKILLS.items():
         fn = getattr(mod, attr, None)
-        if fn is not None:
+        if callable(fn):  # not a module a skill happened to import under a hook's name (`from core import health`)
             yield name, fn
 
 

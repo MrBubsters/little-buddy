@@ -38,7 +38,9 @@ def _prepare_db() -> str:
     load_dotenv(os.path.join(ROOT, ".env"))
     src = os.getenv("DB_PATH") or os.path.join(ROOT, "data", "jarofass.db")
     if os.path.exists(src):
-        shutil.copy(src, tmp)
+        import sqlite3  # the backup API also picks up what is still in the write-ahead log
+        with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as a, sqlite3.connect(tmp) as b:
+            a.backup(b)
     os.environ.update(DB_PATH=tmp, GCAL_ENABLED="false")
     return tmp
 

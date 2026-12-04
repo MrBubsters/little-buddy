@@ -6,6 +6,7 @@ Nothing here knows about calendars or check-ins. Abilities come from skills (too
 live context), the personality from data/persona.md, and everything is sized to LLM_CONTEXT, so a
 bigger model or context window is used automatically.
 """
+import asyncio
 import inspect
 import json
 import os
@@ -33,7 +34,11 @@ reliably in your head. Answer directly when no tool is needed.
 - Tool results are the truth. Never claim you did something unless a tool result says it happened. If a tool \
 returns an error, fix the arguments and retry, or explain what went wrong.
 - If something needs an ability you don't have, say so plainly instead of pretending.
-- Never invent facts about {owner}, their plans or their past."""
+- Never invent facts about {owner}, their plans or their past. Pass tools only details {owner} actually gave.
+- A request can be loosely worded ("close it", "push that to Friday", "the nginx one"). Work out what they mean \
+from the conversation and the context block and act on it; ask only when two readings are really different.
+- A tool result starting "Needs confirmation" means the action is waiting for {owner}'s OK: say so, don't call it done.
+- Asked what you can do: describe your abilities here (your tools; `!help` lists the commands), not their to-do list."""
 
 CONTEXT_NOTE = """The newest message starts with a <context> block that the app adds: the current time, live \
 information (like the schedule) and what you know about {owner}. Use it, but it's background, not something \
@@ -142,15 +147,27 @@ async def build_messages(text: str, ctx: ToolContext) -> tuple[list[dict], list[
     live.append(_memory_section(facts, notes, complete))
     budget -= llm.tokens(live[-1])
 
-    # Recent conversation, newest first, until the budget runs out.
+    # Recent conversation, newest first, until the budget runs out. An earlier reply that used tools is
+    # replayed with its tool calls: shown only the prose ("I've added it"), a small model imitates the
+    # prose and stops calling tools.
     history, used = [], 0
-    for m in reversed(db.recent_messages(config.HISTORY_MESSAGES, ctx.conversation)):
+    for m in reversed(db.recent_messages(config.HISTORY_MESSAGES, ctx.conversation, with_tools=True)):
+        group = [{"role": m["role"], "content": m["content"]}]
         if m["role"] == "assistant":
-            m = {**m, "content": _strip_receipts(m["content"])}
-        cost = llm.tokens(m["content"]) + 4
+            group[0]["content"] = _for_history(m["content"])
+            calls = [c for c in (m.get("tools") or []) if isinstance(c, dict) and c.get("name")][:6]
+            if calls:
+                ids = [f"h{m['id']}_{i}" for i in range(len(calls))]
+                group = [{"role": "assistant", "content": "", "tool_calls": [
+                            {"id": i, "name": c["name"], "arguments": c.get("arguments") or {}} for i, c in zip(ids, calls)]},
+                         *({"role": "tool", "content": str(c.get("result") or "")[:240], "tool_call_id": i,
+                            "name": c["name"]} for i, c in zip(ids, calls)),
+                         group[0]]
+        cost = sum(llm.tokens(x["content"]) + 4 + (llm.tokens(json.dumps(x["tool_calls"])) if x.get("tool_calls") else 0)
+                   for x in group)
         if used + cost > budget:
             break
-        history.insert(0, m)
+        history[0:0] = group
         used += cost
     while history and history[0]["role"] != "user":
         history.pop(0)  # don't start mid-exchange
@@ -177,25 +194,105 @@ _CLAIM_NUDGE = ("[System check: your reply says you saved or changed something, 
 _UNSAVED = "-# ⚠ Nothing was changed this turn."
 # Receipt lines ("-# ✔ Done: ...") are written by the code, never by the model. They're kept out of the
 # history the model sees, because small models copy them and "confirm" changes they never made.
-_RECEIPT = re.compile(r"^-# (?:✔|⚠).*$\n?", re.M)
+_RECEIPT = re.compile(r"^-# .*$\n?", re.M)
 _PRELOGGED = re.compile(r"\[[^\]]+ logged\]")  # a check-in answer the app already saved before the model ran
+_ECHO = re.compile(r"^\s*\[[^\]\n]{0,40} logged\]\s*")  # the model parroting that marker back
+# What an earlier reply that claimed a change without making one is replaced by in the model's history:
+# left as it was, the model copies its own false "I've added the task" on the next request.
+_RETRACTED = "(I answered without calling a tool, so nothing was saved or changed that time.)"
+# Claims that don't start with "I've": "Closed task: X", "The reminder has been set", "#6 is now marked done".
+_CLAIM_WEAK = re.compile(
+    r"(?:^|[.!?]\s+|\n)\W{0,4}(?:Closed|Added|Deleted|Removed|Marked|Updated|Created|Scheduled|Saved|Logged|Completed|"
+    r"Cancell?ed|Queued|Started|Rescheduled|Moved|Renamed)\b"
+    r"|\b(?:has|have|had) been (?:added|removed|deleted|marked|updated|created|scheduled|saved|logged|completed|"
+    r"cancell?ed|queued|closed|set|moved|rescheduled|renamed|started)\b"
+    r"|\b(?:is|are) now (?:marked|set|scheduled|closed|complete|done|queued|saved)\b"
+    r"|\b(?:reminder|task|event|deadline|ticket) (?:is|was) (?:set|added|created|saved|scheduled|queued|closed)\b", re.I)
+# A message that asks for something to be done (as opposed to a question or small talk).
+_COMMAND = re.compile(
+    r"^\W*(?:(?:hey|ok|okay|please|pls|can you|could you|would you|will you|i need you to|i want you to|go ahead and|"
+    r"let'?s|now)\W+)*(?:add|create|make|set(?: up)?|schedule|remind|close|complete|finish|check off|tick off|mark|"
+    r"delete|remove|cancel|move|push|bump|reschedule|postpone|rename|update|change|log|save|remember|note|start|"
+    r"open|spin up|kick off|launch|merge|forget|restore|resolve|put|book|plan|done with)\b", re.I)
+_DECIDE = ("[System check: your draft reply was discarded because no tool was called, so nothing was saved or changed. "
+           "Decide again from {owner}'s last message. Answer in JSON: \"intent\" is \"act\" if the message asks to "
+           "save, change, finish, delete, schedule or start something (then \"calls\" lists the tool call(s) that do "
+           "it, with only details {owner} gave), or \"answer\" if it only needs a reply. \"reply\" is what to tell "
+           "them when there are no calls; it must not claim anything was saved or changed.]")
 
 
 def _strip_receipts(text: str) -> str:
     return _RECEIPT.sub("", text or "").rstrip()
 
 
+def _for_history(text: str) -> str:
+    """An earlier assistant message as the model should see it: no receipts, no false claims, no echoes."""
+    if _UNSAVED in (text or ""):
+        return _RETRACTED
+    return _ECHO.sub("", _strip_receipts(text))
+
+
+def wants_action(text: str) -> bool:
+    """True when a message reads as an instruction to do something ("close 6", "remind me to...")."""
+    t = (text or "").strip()
+    return bool(_COMMAND.match(t) or re.search(r"\bremind me\b", t, re.I)) and not t.endswith("?")
+
+
+def _claims(reply: str) -> bool:
+    return bool(_CLAIM.search(reply) or _CLAIM_WEAK.search(reply))
+
+
 def _can_schedule(schemas: list[dict]) -> bool:
     return any(s["function"]["name"] in ("schedule_job", "add_item") for s in schemas)
 
 
-def _unbacked(reply: str, text: str, schemas: list[dict]) -> str | None:
-    """A nudge if the reply promises or claims a change that no tool made this turn."""
+def _unbacked(reply: str, text: str, schemas: list[dict], called: bool = False) -> str | None:
+    """A nudge if the reply promises or claims a change that no tool made this turn, or if the message
+    asked for something to be done and the model answered without touching a tool."""
     if _PROMISE.search(reply) and _can_schedule(schemas):
         return _NUDGE
-    if _CLAIM.search(reply) and not _PRELOGGED.match(text) and schemas:
+    if not schemas or _PRELOGGED.match(text):
+        return None
+    if _CLAIM.search(reply):
         return _CLAIM_NUDGE
+    if wants_action(text) and _CLAIM_WEAK.search(reply):
+        return _CLAIM_NUDGE  # "Closed task: X" with nothing closed. A question or a redirect back is left alone.
     return None
+
+
+def _route_schema(schemas: list[dict]) -> dict:
+    """JSON schema for a forced decision: which of the available tools to call, with exactly their arguments."""
+    variants = []
+    for t in schemas:
+        f = t["function"]
+        variants.append({"type": "object", "additionalProperties": False, "required": ["tool", "arguments"],
+                         "properties": {"tool": {"const": f["name"]},
+                                        "arguments": {**f["parameters"], "additionalProperties": False}}})
+    return {"type": "object", "required": ["intent", "calls", "reply"],
+            "properties": {"intent": {"enum": ["act", "answer"]},
+                           "calls": {"type": "array", "items": {"anyOf": variants}, "maxItems": 5},
+                           "reply": {"type": "string"}}}
+
+
+async def _decide(messages: list[dict], schemas: list[dict]) -> tuple[list[dict], str, dict]:
+    """Ask once more, with the output constrained to JSON: (tool calls, reply if none, the question asked).
+
+    Small models that "confirm" a change in prose usually do pick the right tool when the grammar leaves
+    them no other way to answer. A backend that ignores the schema just answers in text: that's the reply."""
+    ask = {"role": "user", "content": _DECIDE.replace("{owner}", config.owner())}
+    resp = await llm.chat(messages + [ask], schemas, schema=_route_schema(schemas), temperature=0)
+    if resp.tool_calls:
+        return resp.tool_calls, "", ask
+    try:
+        data = json.loads(resp.content)
+        if not isinstance(data, dict) or "calls" not in data:
+            raise ValueError
+    except ValueError:
+        return [], resp.content or "", ask
+    known = {s["function"]["name"] for s in schemas}
+    calls = [{"id": f"forced_{i}", "name": c["tool"], "arguments": c.get("arguments") or {}}
+             for i, c in enumerate(data.get("calls") or []) if isinstance(c, dict) and c.get("tool") in known]
+    return calls, str(data.get("reply") or ""), ask
 
 
 def _cap(result: str, messages: list[dict], schemas: list[dict]) -> str:
@@ -205,46 +302,86 @@ def _cap(result: str, messages: list[dict], schemas: list[dict]) -> str:
     return result if len(result) <= room else result[:room] + f"\n… (cut off: {len(result) - room} more characters)"
 
 
+_locks: dict[str, asyncio.Lock] = {}
+
+
 async def chat(text: str, ctx: ToolContext | None = None) -> str:
-    """Answer one message. Saves the exchange to the conversation's history."""
+    """Answer one message. Saves the exchange to the conversation's history.
+
+    One message at a time per conversation: two arriving together would otherwise each build their
+    prompt from the same history and save their exchanges interleaved."""
     ctx = ctx or ToolContext()
+    lock = _locks.setdefault(ctx.conversation, asyncio.Lock())
+    async with lock:
+        return await _chat(text, ctx)
+
+
+async def _run_calls(calls: list[dict], messages: list[dict], schemas: list[dict], ctx: ToolContext,
+                     receipts: list[str], waiting: list[str]) -> None:
+    from core import confirm
+    for call in calls:
+        result = await REGISTRY.run(call["name"], call["arguments"], ctx)
+        print(f"[tool] {call['name']}({json.dumps(call['arguments'], default=str)}) -> {result[:300]}")
+        ctx.extra.setdefault("trace", []).append(
+            {"name": call["name"], "arguments": call["arguments"], "result": result[:240]})
+        messages.append({"role": "tool", "content": _cap(result, messages, schemas),
+                         "tool_call_id": call["id"], "name": call["name"]})
+        t = REGISTRY.resolve(call["name"], ctx)
+        if result.startswith(confirm.PREFIX):
+            waiting.append(result.split(" NOT done yet", 1)[0])
+        elif t and t.writes and not result.startswith("Error"):
+            receipts.append(result.splitlines()[0])
+
+
+async def _chat(text: str, ctx: ToolContext) -> str:
+    ctx.extra.setdefault("user_text", text)  # tools check what was actually asked against what the model passes
     messages, schemas = await build_messages(text, ctx)
-    reply, receipts, nudged = "", [], False
+    reply, receipts, waiting, nudged, called, truncated = "", [], [], False, False, False
     for step in range(config.LLM_MAX_STEPS):
         last = step == config.LLM_MAX_STEPS - 1
         if last:
             messages.append({"role": "user", "content": "[You've used many steps. Answer now with what you have.]"})
-        resp = await llm.chat(messages, None if last else schemas)
+        resp = await llm.chat(messages, None if last else schemas, max_tokens=config.LLM_REPLY_TOKENS)
         if not resp.tool_calls:
             faked = _strip_receipts(resp.content) != (resp.content or "").rstrip()
-            reply = _strip_receipts(resp.content)
-            nudge = None if last or nudged or receipts else _unbacked(reply, text, schemas)
-            if faked and not receipts and not nudge and not last and not nudged and schemas:
+            reply, truncated = _ECHO.sub("", _strip_receipts(resp.content)), resp.truncated
+            done = bool(receipts or waiting)
+            nudge = None if last or nudged or done else _unbacked(reply, text, schemas, called)
+            if faked and not done and not nudge and not last and not nudged and schemas:
                 nudge = _CLAIM_NUDGE  # it wrote its own receipt lines instead of calling a tool
-            if nudge:
-                # Small models often promise to do something later, or say they saved something, without a tool call.
-                nudged = True
+            if not nudge:
+                break
+            # Small models often promise to do something later, or say they saved something, without a tool call.
+            nudged = True
+            if not config.LLM_STRUCTURED_FALLBACK:
                 messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": nudge}]
                 continue
-            break
+            calls, answer, ask = await _decide(messages, schemas)
+            if not calls:
+                reply = _ECHO.sub("", _strip_receipts(answer)) or reply
+                break
+            print(f"[agent] no tool was called for {text[:60]!r}; the forced decision picked "
+                  f"{', '.join(c['name'] for c in calls)}")
+            called = True
+            messages += [ask, {"role": "assistant", "content": "", "tool_calls": calls}]
+            await _run_calls(calls, messages, schemas, ctx, receipts, waiting)
+            continue
+        called = True
         messages.append({"role": "assistant", "content": resp.content, "tool_calls": resp.tool_calls})
-        for call in resp.tool_calls:
-            result = await REGISTRY.run(call["name"], call["arguments"], ctx)
-            print(f"[tool] {call['name']}({json.dumps(call['arguments'], default=str)}) -> {result[:300]}")
-            messages.append({"role": "tool", "content": _cap(result, messages, schemas),
-                             "tool_call_id": call["id"], "name": call["name"]})
-            t = REGISTRY.get(call["name"])
-            if t and t.writes and not result.startswith("Error"):
-                receipts.append(result.splitlines()[0])
-    reply = await style.finish(ctx.mode, reply or ("Done." if receipts else "Hmm, I didn't get an answer together. Could you try again?"))
+        await _run_calls(resp.tool_calls, messages, schemas, ctx, receipts, waiting)
+    if truncated and reply:
+        reply += " … (cut off: ask me to continue)"
+    fallback = "Done." if receipts else "That's waiting for your OK." if waiting else \
+        "Hmm, I didn't get an answer together. Could you try again?"
+    reply = await style.finish(ctx.mode, reply or fallback)
     # Ground truth from the code, not the model: what was actually changed this turn.
     # "-# " renders as small grey subtext in Discord.
-    if receipts:
-        reply += "\n" + "\n".join(f"-# ✔ {r}" for r in receipts)
-    elif schemas and _CLAIM.search(reply) and not _PRELOGGED.match(text):
+    if receipts or waiting:
+        reply += "\n" + "\n".join([f"-# ✔ {r}" for r in receipts] + [f"-# ⏳ {w}" for w in waiting])
+    elif schemas and not _PRELOGGED.match(text) and (_CLAIM.search(reply) or (wants_action(text) and _CLAIM_WEAK.search(reply))):
         reply += "\n" + _UNSAVED  # it still claims a change no tool made: say so rather than let it stand
     db.add_message("user", text if ctx.is_owner else f"({ctx.speaker or 'someone'} says) {text}", ctx.conversation)
-    db.add_message("assistant", reply, ctx.conversation)
+    db.add_message("assistant", reply, ctx.conversation, tools=ctx.extra.pop("trace", None))
     return reply
 
 

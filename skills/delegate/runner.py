@@ -1,11 +1,15 @@
 """Queue worker for coding tickets: starts queued runs when there's room, each in its own git worktree,
 records the outcome and tells the owner. Driven by the skill's on_tick (every ~30 s)."""
 import asyncio
+import json
 import os
+import re
+import shlex
 import time
 from datetime import datetime
 
 import config
+from core import db
 from core.app import app
 from skills.delegate import claude_code, opencode, store
 
@@ -54,6 +58,28 @@ stopped until the original objective is complete and reported as usual. Original
 {objective}"""
 
 
+async def _notify(task: dict, text: str, **opts):
+    """Tell the owner about a ticket: in its thread when it has one, else in the main channel."""
+    return await app.notify(text, "main", thread=task.get("thread_id"), **opts)
+
+
+async def ensure_thread(task: dict) -> dict:
+    """Give a ticket its own thread (once), so its updates, result and follow-ups stay together."""
+    if task.get("thread_id") or not config.AGENT_THREADS:
+        return task
+    where = task["repository"][len(store.NEW):] if store.is_new_project(task) else task["repository"]
+    name = f"ticket-{task['id']} · {where} · {store.slug(task['objective'], 'work', words=5, skip_stopwords=True)}"
+    first = (f"🧵 **Ticket #{task['id']}** · {where} · {task['tier']} ({task['model']})\n> "
+             f"{' '.join(task['objective'].split())[:600]}\n"
+             f"-# Updates and the result land here. Reply in this thread to follow up, or say `status`, `merge`, "
+             f"`close pr`, `discard` or `cancel`.")
+    thread_id = await app.thread(name[:95], first, "main")
+    if thread_id:
+        store.update_task(task["id"], thread_id=int(thread_id))
+        task = store.get_task(task["id"])
+    return task
+
+
 # ---------- queue ----------
 async def tick() -> None:
     while len(ACTIVE) < config.AGENT_MAX_CONCURRENT:
@@ -67,13 +93,20 @@ async def tick() -> None:
                    f"may cost up to ${config.AGENT_MAX_BUDGET_USD:.2f}). Raise AGENT_MONTHLY_BUDGET_USD or wait.")
             store.update_run(run["id"], status="failed", finished_at=store.ts(), error=msg)
             store.update_task(task["id"], status="failed", summary=msg)
-            await app.notify(f"❌ Ticket #{task['id']} ({task['repository']}) not started. {msg}", "main")
+            db.audit("ticket:refused", {"ticket": task["id"]}, msg, ok=False)
+            await _notify(task, f"❌ Ticket #{task['id']} ({task['repository']}) not started. {msg}")
             continue
         store.update_run(run["id"], status="running", started_at=store.ts())
         store.update_task(task["id"], status="running")
         LIVE[task["id"]] = {"started_at": store.ts(), "tools": 0, "last": ""}
         print(f"[delegate] ticket #{task['id']} run #{run['id']} starting: {task['repository']} "
               f"({task['tier']}: {task['backend']} {task['model']})")
+        db.audit("ticket:running", {"ticket": task["id"], "run": run["id"], "repository": task["repository"],
+                                    "tier": task["tier"], "model": task["model"]})
+        task = await ensure_thread(task)
+        if task.get("thread_id"):  # lifecycle updates stay in the thread; the channel only gets the result
+            await _notify(task, f"🔧 Ticket #{task['id']} is **running** (run #{run['id']}, {task['tier']}: "
+                                f"{task['model']}).", mention=False)
         ACTIVE[task["id"]] = asyncio.create_task(_execute(task, run))
 
 
@@ -114,10 +147,124 @@ async def _work(task: dict, run: dict) -> claude_code.Outcome:
     backend = BACKENDS.get(task["backend"])
     if not backend:
         raise RuntimeError(f"unknown backend '{task['backend']}'")
+    prompt = run["prompt"]
+    if run["prompt"] == task["objective"]:  # the first run gets the brief's extras; follow-ups are the user's words
+        prompt += await _brief_extras(task)
     return await backend.run(
-        run["prompt"], task["worktree"], model=task["model"], budget_usd=config.AGENT_MAX_BUDGET_USD,
+        prompt, task["worktree"], model=task["model"], budget_usd=config.AGENT_MAX_BUDGET_USD,
         system_prompt=system, resume=task["session_id"], key=task["id"],
-        timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, on_progress=progress)
+        timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, on_progress=progress, log_dir=artifacts_dir(task, run))
+
+
+def artifacts_dir(task: dict, run: dict) -> str | None:
+    """Where one run's full output, diff and test log are kept (None = AGENT_ARTIFACTS is switched off)."""
+    if not config.AGENT_ARTIFACTS:
+        return None
+    return os.path.join(config.AGENT_ARTIFACTS, f"ticket-{task['id']}", f"run-{run['id']}")
+
+
+async def _brief_extras(task: dict) -> str:
+    """Issue details and the verification command, appended to the objective for the worker."""
+    out = ""
+    if task.get("issue") and not store.is_new_project(task):
+        raw = await _gh(config.AGENT_REPOS[task["repository"]], "issue", "view", str(task["issue"]),
+                        "--json", "title,body,url")
+        try:
+            issue = json.loads(raw) if raw else None
+        except ValueError:
+            issue = None
+        if issue:
+            out += (f"\n\nGitHub issue #{task['issue']}: {issue.get('title', '')}\n{issue.get('url', '')}\n"
+                    f"{(issue.get('body') or '').strip()[:6000]}\n"
+                    f"Put \"Fixes #{task['issue']}\" in the pull request body.")
+        else:
+            out += f"\n\nThis is about GitHub issue #{task['issue']} (read it with `gh issue view {task['issue']}`)."
+    if task.get("verify_cmd"):
+        out += (f"\n\nVerification command: `{task['verify_cmd']}`. The work is done only when it passes: run it "
+                f"before you finish and report its result.")
+    return out
+
+
+# Commands the assistant will re-run itself after the worker, to report a pass/fail it has seen with its own
+# eyes. Anything else is left to the worker's own report: this text came through a language model.
+_SAFE_VERIFY = re.compile(
+    r"(?:python3?(?:\.\d+)? -m )?(?:pytest|unittest)(?: [\w./=:\[\],-]+)*"
+    r"|(?:npm|pnpm|yarn|bun)(?: run)? (?:test|lint|typecheck|check|build)(?::[\w-]+)?(?: [\w./=:-]+)*"
+    r"|(?:cargo|go) (?:test|build|vet|check|clippy)(?: [\w./=:-]+)*"
+    r"|make (?:test|check|lint|build)|(?:ruff|mypy|tox|nox|eslint|tsc|pyright)(?: [\w./=:-]+)*")
+
+
+async def _verify(task: dict, folder: str | None) -> dict | None:
+    cmd = (task.get("verify_cmd") or "").strip()
+    if not cmd or not task.get("worktree") or not os.path.isdir(task["worktree"]):
+        return None
+    if not _SAFE_VERIFY.fullmatch(cmd):
+        return {"command": cmd, "ran": False, "note": "not re-run by the assistant; see the worker's own report"}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *shlex.split(cmd), cwd=task["worktree"], env=claude_code.environment(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), config.AGENT_VERIFY_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return {"command": cmd, "ran": True, "passed": False, "exit_code": None,
+                    "note": f"timed out after {config.AGENT_VERIFY_TIMEOUT}s"}
+    except (OSError, ValueError) as e:
+        return {"command": cmd, "ran": False, "note": f"couldn't start: {e}"}
+    text = out.decode(errors="replace")
+    if folder:
+        _write(folder, "test.log", f"$ {cmd}\n{text}\n[exit {proc.returncode}]\n")
+    tail = "\n".join(text.strip().splitlines()[-6:])[-600:]
+    return {"command": cmd, "ran": True, "passed": proc.returncode == 0, "exit_code": proc.returncode, "tail": tail}
+
+
+def _write(folder: str, name: str, text: str) -> None:
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "w", encoding="utf-8", errors="replace") as f:
+            f.write(text)
+    except OSError as e:
+        print(f"[delegate] couldn't write {name} to {folder}: {e!r}")
+
+
+async def _collect(task: dict, run: dict, o: claude_code.Outcome, status: str, pr: str | None) -> dict:
+    """The structured result of a run, also written to its artifacts folder with the diff and test log."""
+    folder = artifacts_dir(task, run)
+    payload = {"ticket": task["id"], "run": run["id"], "status": status, "summary": o.text[:4000], "pr_url": pr,
+               "branch": task.get("branch"), "files_changed": [], "diff_stats": "", "test_results": None,
+               "cost_usd": o.cost_usd, "turns": o.turns, "tools": o.tools, "exit_code": o.exit_code,
+               "error": o.error_kind, "session_id": o.session_id, "artifacts": folder}
+    wt = task.get("worktree")
+    if wt and os.path.isdir(wt):
+        try:
+            if store.is_new_project(task):
+                files = (await _git(wt, "ls-files")).splitlines()
+                payload["files_changed"] = files[:200]
+                payload["diff_stats"] = f"{len(files)} file(s) in the project"
+                patch = ""
+            else:
+                base = await _default_branch(config.AGENT_REPOS[task["repository"]])
+                start = f"origin/{base}" if await _git_ok(wt, "rev-parse", "--verify", "--quiet", f"origin/{base}") else base
+                fork = await _git(wt, "merge-base", "HEAD", start)
+                # Against the fork point and including uncommitted work, so a run that stopped half-way still shows.
+                payload["files_changed"] = [x for x in (await _git(wt, "diff", "--name-only", fork)).splitlines() if x][:200]
+                payload["diff_stats"] = ((await _git(wt, "diff", "--shortstat", fork)).strip()
+                                         or "no changes against " + base)
+                patch = await _git(wt, "diff", fork)
+                untracked = [x[3:] for x in (await _git(wt, "status", "--porcelain")).splitlines() if x.startswith("??")]
+                if untracked:
+                    payload["untracked"] = untracked[:50]
+            if folder and patch:
+                _write(folder, "diff.patch", patch[:5_000_000])
+        except (RuntimeError, KeyError, OSError) as e:
+            payload["diff_stats"] = f"(couldn't read the diff: {str(e)[:120]})"
+        if o.ok:
+            payload["test_results"] = await _verify(task, folder)
+    if folder:
+        _write(folder, "result.json", json.dumps(payload, indent=2, default=str))
+    return payload
 
 
 async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> None:
@@ -140,6 +287,15 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
                       summary=o.text[:4000], cost_usd=(task["cost_usd"] or 0) + o.cost_usd)
     print(f"[delegate] ticket #{task['id']} run #{run['id']} {run_status}: {o.turns} turns, {o.tools} tools, "
           f"${o.cost_usd:.2f}, exit {o.exit_code}, error={o.error_kind}, pr={pr}")
+    try:
+        payload = await _collect(store.get_task(task["id"]), run, o, status, pr)
+    except Exception as e:  # noqa: BLE001 - bookkeeping must never hide the result from the owner
+        print(f"[delegate] couldn't collect artifacts for run #{run['id']}: {e!r}")
+        payload = {}
+    store.update_run(run["id"], artifacts=payload.get("artifacts"), payload=json.dumps(payload, default=str))
+    db.audit(f"ticket:{status}", {"ticket": task["id"], "run": run["id"], "pr": pr, "cost_usd": o.cost_usd,
+                                  "diff": payload.get("diff_stats"), "artifacts": payload.get("artifacts")},
+             o.text[:500], ok=o.ok)
     if pr and o.ok:
         await _ensure_pr_body(store.get_task(task["id"]), pr)
     if status == "failed" and o.error_kind == "transient":  # not auth, budget or credits: those need a human
@@ -148,13 +304,25 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
             store.add_run(task["id"], RETRY_PROMPT.format(mark=RETRY_MARK, n=used + 1, error=o.text[:200].strip(),
                                                           objective=task["objective"]))
             store.update_task(task["id"], status="queued")
-            await app.notify(f"⚠️ Ticket #{task['id']} ({task['repository']}) was interrupted: {o.text[:300].strip()}\n"
-                             f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.", "main")
+            await _notify(task, f"⚠️ Ticket #{task['id']} ({task['repository']}) was interrupted: {o.text[:300].strip()}\n"
+                                f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.")
             return
-    await app.notify(_report(store.get_task(task["id"]), o, live), "main")
+    task = store.get_task(task["id"])
+    await _notify(task, _report(task, o, live, payload), actions=next_actions(task))
 
 
-def _report(t: dict, o: claude_code.Outcome, live: dict) -> str:
+def next_actions(t: dict) -> list[dict]:
+    """Buttons offered under a finished ticket. Each one still asks for confirmation before it acts."""
+    if t["status"] == "awaiting_review" and t["pr_url"]:
+        return [{"label": "Merge PR", "tool": "merge_pr", "args": {"ticket": t["id"]}, "style": "success"},
+                {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"},
+                {"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
+    if t["status"] in ("completed", "failed", "cancelled", "pr_closed") and not store.is_new_project(t) and t["worktree"]:
+        return [{"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
+    return []
+
+
+def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = None) -> str:
     done_word = (f"finished; the project is at `{t['worktree']}` (no remote yet)" if store.is_new_project(t) else
                  f"finished without a PR. If it's asking something, answer with `!continue {t['id']} <answer>`")
     word = {"awaiting_review": "done, PR ready for review", "completed": done_word,
@@ -166,6 +334,18 @@ def _report(t: dict, o: claude_code.Outcome, live: dict) -> str:
         lines.append(f"PR: {t['pr_url']}")
     if o.error_hint:
         lines.append(o.error_hint)
+    payload = payload or {}
+    facts = []
+    if payload.get("diff_stats") and not store.is_new_project(t):
+        facts.append(f"{len(payload.get('files_changed') or [])} file(s): {payload['diff_stats']}")
+    tests = payload.get("test_results")
+    if tests and tests.get("ran"):
+        mark = "✅ passed" if tests.get("passed") else f"❌ FAILED ({tests.get('note') or 'exit ' + str(tests.get('exit_code'))})"
+        facts.append(f"`{tests['command']}` re-run here: {mark}")
+    elif tests:
+        facts.append(f"`{tests['command']}`: {tests.get('note')}")
+    if facts:
+        lines.append("-# " + " · ".join(facts))
     mins = 0
     if live.get("started_at"):
         mins = int((datetime.fromisoformat(store.ts()) - datetime.fromisoformat(live["started_at"])).total_seconds() // 60)
@@ -230,6 +410,82 @@ async def close(task_id: int) -> str:
     return f"Closed ticket #{task_id}; worktree removed."
 
 
+async def merge(task_id: int) -> str:
+    """Merge a ticket's PR on GitHub (only ever called after the owner confirmed)."""
+    t = store.get_task(task_id)
+    if not t:
+        return f"Error: no ticket #{task_id}."
+    if not t["pr_url"]:
+        return f"Error: ticket #{task_id} has no pull request to merge."
+    if t["status"] == "merged":
+        return f"Ticket #{task_id}'s PR is already merged: {t['pr_url']}"
+    if t["status"] in store.TASK_ACTIVE:
+        return f"Error: ticket #{task_id} is still {t['status']}; wait for it to finish."
+    ok, out = await _gh_run(os.path.expanduser("~"), "pr", "merge", t["pr_url"], f"--{config.AGENT_MERGE_METHOD}", timeout=90)
+    if not ok and "already merged" not in out.lower():
+        return f"Error: GitHub refused the merge of {t['pr_url']}: {out[-400:] or 'no details'}"
+    await sync_prs(notify=False)
+    t = store.get_task(task_id)
+    if t["status"] != "merged":  # GitHub may take a moment to report it
+        store.update_task(task_id, status="merged")
+    return f"Merged {t['pr_url']} (ticket #{task_id}, {t['repository']})."
+
+
+async def close_pr(task_id: int) -> str:
+    """Close a ticket's PR without merging (the branch and worktree stay, so it can be reopened or continued)."""
+    t = store.get_task(task_id)
+    if not t:
+        return f"Error: no ticket #{task_id}."
+    if not t["pr_url"]:
+        return f"Error: ticket #{task_id} has no pull request."
+    if t["status"] == "merged":
+        return f"Error: ticket #{task_id}'s PR is already merged."
+    ok, out = await _gh_run(os.path.expanduser("~"), "pr", "close", t["pr_url"], timeout=60)
+    if not ok and "already closed" not in out.lower():
+        return f"Error: couldn't close {t['pr_url']}: {out[-400:] or 'no details'}"
+    if t["status"] not in store.TASK_ACTIVE:
+        store.update_task(task_id, status="pr_closed")
+    return f"Closed {t['pr_url']} without merging (ticket #{task_id}). `!continue {task_id} <message>` picks it up again."
+
+
+async def discard(task_id: int) -> str:
+    """Throw a ticket's work away: close its PR, delete its branch and remove its worktree."""
+    t = store.get_task(task_id)
+    if not t:
+        return f"Error: no ticket #{task_id}."
+    if t["status"] in store.TASK_ACTIVE:
+        return f"Error: ticket #{task_id} is still {t['status']}; `!cancel {task_id}` first."
+    if t["status"] == "merged":
+        return f"Error: ticket #{task_id} is merged; there's nothing to discard."
+    if store.is_new_project(t):
+        store.update_task(task_id, status="closed")
+        return f"Closed ticket #{task_id}. Its folder {t['worktree']} was left alone; delete it yourself if you want it gone."
+    notes = []
+    if t["pr_url"] and (await pr_state(t["pr_url"]) or "").upper() == "OPEN":
+        ok, out = await _gh_run(os.path.expanduser("~"), "pr", "close", t["pr_url"], "--delete-branch", timeout=60)
+        notes.append("PR closed" if ok else f"PR NOT closed ({out[-150:]})")
+    repo = config.AGENT_REPOS.get(t["repository"])
+    if repo and t["worktree"] and os.path.isdir(t["worktree"]):
+        notes.append("worktree removed" if await _git_ok(repo, "worktree", "remove", "--force", t["worktree"])
+                     else "worktree NOT removed")
+    if repo and t["branch"] and t["branch"].startswith("agent/"):
+        if await _git_ok(repo, "branch", "-D", t["branch"]):
+            notes.append(f"branch {t['branch']} deleted")
+    store.update_task(task_id, status="closed")
+    return f"Discarded ticket #{task_id} ({t['repository']}): {', '.join(notes) or 'nothing was left to remove'}."
+
+
+async def _gh_run(cwd: str, *args: str, timeout: float = 30) -> tuple[bool, str]:
+    """Run gh and return (succeeded, combined output), for actions whose failure reason matters."""
+    try:
+        proc = await asyncio.create_subprocess_exec("gh", *args, cwd=cwd, env=claude_code.environment(),
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (OSError, asyncio.TimeoutError) as e:
+        return False, f"{e.__class__.__name__}: {e}"
+    return proc.returncode == 0, out.decode(errors="replace").strip()
+
+
 # ---------- PR status ----------
 PR_STATES = {"OPEN": "awaiting_review", "MERGED": "merged", "CLOSED": "pr_closed"}
 _last_pr_sync = 0.0
@@ -241,22 +497,98 @@ async def pr_state(url: str) -> str | None:
     return out.strip().upper() if out else None
 
 
+_FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"}
+
+
+async def pr_details(url: str) -> dict | None:
+    """Review and CI state of a PR, boiled down to what's worth a notification. None when gh can't tell."""
+    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json",
+                    "reviewDecision,statusCheckRollup,reviews,comments")
+    try:
+        data = json.loads(out) if out else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return None
+    rollup = data.get("statusCheckRollup") or []
+    states = [(c.get("conclusion") or c.get("state") or c.get("status") or "").upper() for c in rollup]
+    checks = "none" if not states else "failing" if any(x in _FAILED for x in states) else \
+        "pending" if any(x in ("", "PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING") for x in states) else "passing"
+    failed = [c.get("name") or c.get("context") or "check" for c, x in zip(rollup, states) if x in _FAILED]
+
+    def last(items: list) -> dict | None:
+        items = [i for i in items if (i.get("body") or "").strip() or i.get("state")]
+        if not items:
+            return None
+        i = items[-1]
+        return {"author": (i.get("author") or {}).get("login") or "someone", "state": i.get("state") or "",
+                "body": " ".join((i.get("body") or "").split())[:300]}
+    reviews, comments = data.get("reviews") or [], data.get("comments") or []
+    return {"review": data.get("reviewDecision") or "", "checks": checks, "failed": failed[:5],
+            "reviews": len(reviews), "comments": len(comments), "last_review": last(reviews), "last_comment": last(comments)}
+
+
+def pr_events(t: dict, old: dict | None, new: dict) -> list[str]:
+    """What changed on a ticket's PR since it was last looked at (nothing on the first look)."""
+    if not old:
+        return []
+    head, out = f"Ticket #{t['id']} ({t['repository']})", []
+    if new["checks"] != old.get("checks") and new["checks"] in ("failing", "passing"):
+        out.append(f"{'❌' if new['checks'] == 'failing' else '✅'} {head}: CI is {new['checks']}"
+                   + (f" ({', '.join(new['failed'])})" if new.get("failed") else "") + f" — {t['pr_url']}")
+    if new["reviews"] > old.get("reviews", 0) and new.get("last_review"):
+        r = new["last_review"]
+        word = {"APPROVED": "approved ✅", "CHANGES_REQUESTED": "requested changes ✏️", "COMMENTED": "commented"}.get(
+            r["state"], r["state"].lower() or "reviewed")
+        out.append(f"👀 {head}: {r['author']} {word}" + (f": “{r['body']}”" if r["body"] else "") + f" — {t['pr_url']}")
+    elif new["review"] != old.get("review") and new["review"]:
+        out.append(f"👀 {head}: review is now {new['review'].replace('_', ' ').lower()} — {t['pr_url']}")
+    if new["comments"] > old.get("comments", 0) and new.get("last_comment"):
+        c = new["last_comment"]
+        out.append(f"💬 {head}: {c['author']} commented: “{c['body']}” — {t['pr_url']}")
+    if out and (new["checks"] == "failing" or new["review"] == "CHANGES_REQUESTED" or new["comments"] > old.get("comments", 0)):
+        out.append(f"-# Reply in the ticket's thread (or `!continue {t['id']} <what to do>`) to have the agent address it.")
+    return out
+
+
 async def sync_prs(notify: bool = True) -> list[str]:
-    """Bring tickets waiting on a PR in line with GitHub. Returns one line per ticket that changed."""
+    """Bring tickets waiting on a PR in line with GitHub: merged / closed / reopened, new reviews and comments,
+    CI turning red or green. Returns one line per change."""
     tasks = [t for t in store.list_tasks(store.TASK_PR, limit=100) if t["pr_url"]]
     states = await asyncio.gather(*(pr_state(t["pr_url"]) for t in tasks))
-    changes = []
+    changes, per_ticket = [], []
     for t, state in zip(tasks, states):
+        lines = []
+        if store.get_task(t["id"])["status"] != t["status"]:
+            continue  # a follow-up started meanwhile
         new = PR_STATES.get(state or "")
-        if not new or new == t["status"] or store.get_task(t["id"])["status"] != t["status"]:
-            continue  # unknown, unchanged, or a follow-up started meanwhile
-        line = f"{store.ICONS[new]} Ticket #{t['id']} ({t['repository']}): PR {state.lower()} — {t['pr_url']}"
-        if new == "merged":
-            line += await _remove_merged_worktree(t)
-        store.update_task(t["id"], status=new)
-        changes.append(line)
+        if new and new != t["status"]:
+            line = f"{store.ICONS[new]} Ticket #{t['id']} ({t['repository']}): PR {state.lower()} — {t['pr_url']}"
+            if new == "merged":
+                line += await _remove_merged_worktree(t)
+            store.update_task(t["id"], status=new)
+            db.audit(f"ticket:{new}", {"ticket": t["id"], "pr": t["pr_url"]})
+            lines.append(line)
+        if (state or "").upper() == "OPEN":
+            details = await pr_details(t["pr_url"])
+            if details:
+                try:
+                    old = json.loads(t.get("pr_snapshot") or "null")
+                except ValueError:
+                    old = None
+                lines += pr_events(t, old, details)
+                if details != old:
+                    store.update_task(t["id"], pr_snapshot=json.dumps(details))
+        if lines:
+            changes += lines
+            per_ticket.append((store.get_task(t["id"]), lines))
     if changes and notify:
-        await app.notify("\n".join(changes), "main")
+        loose = [line for t, lines in per_ticket if not t.get("thread_id") for line in lines]
+        for t, lines in per_ticket:
+            if t.get("thread_id"):
+                await _notify(t, "\n".join(lines), actions=next_actions(t))
+        if loose:
+            await app.notify("\n".join(loose), "main")
     return changes
 
 

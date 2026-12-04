@@ -12,7 +12,8 @@ import json
 import re
 
 import config
-from skills.delegate.claude_code import PROCESSES, STREAM_LIMIT, TRANSIENT, Outcome, environment, stop
+from skills.delegate.claude_code import (PROCESSES, STREAM_LIMIT, TRANSIENT, Outcome, _log, close_logs,
+                                         environment, open_logs, stop)
 
 _AUTH = re.compile(r"\b401\b|unauthorized|invalid api key|incorrect api key|authentication|no api key|missing api key", re.I)
 _LIMIT = re.compile(r"\b429\b|rate limit|quota|too many requests|overloaded|no credits|insufficient[_ ]quota|billing", re.I)
@@ -29,8 +30,9 @@ def command(*, model: str, cwd: str, resume: str | None) -> list[str]:
 
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
               resume: str | None = None, key: int = 0, timeout_s: float | None = None,
-              on_progress=None) -> Outcome:
+              on_progress=None, log_dir: str | None = None) -> Outcome:
     out = Outcome()
+    logs = open_logs(log_dir)
     proc = await asyncio.create_subprocess_exec(
         *command(model=model, cwd=cwd, resume=resume), cwd=cwd, env=environment(),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -50,10 +52,12 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
     async def read_err():
         while chunk := await proc.stderr.read(4096):
             stderr_chunks.append(chunk)
+            _log(logs, "err", chunk)
 
     async def read_out():
         nonlocal last_message, over_budget
         async for raw in proc.stdout:
+            _log(logs, "out", raw)
             try:
                 ev = json.loads(raw)
             except ValueError:
@@ -104,6 +108,7 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
             await stop(key)
             await proc.wait()
         PROCESSES.pop(key, None)
+        close_logs(logs)
 
     out.exit_code = proc.returncode
     out.stderr = b"".join(stderr_chunks).decode(errors="replace")[-4000:]

@@ -1,4 +1,5 @@
 """Planner storage: items (events, deadlines, tasks, reminders) and the Google Calendar mirror."""
+import difflib
 import re
 from datetime import datetime, timedelta
 
@@ -155,29 +156,79 @@ def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _FILLER and (len(w) > 2 or w.isdigit())}
 
 
+def _same(a: str, b: str) -> bool:
+    """Two words that mean the same to a person: 'dev'/'development', 'link'/'links', 'edgecase'/'edgecases',
+    a one-letter typo in a longer word."""
+    if a == b:
+        return True
+    if a.isdigit() or b.isdigit():
+        return False
+    short, long = sorted((a, b), key=len)
+    if len(short) >= 3 and long.startswith(short):
+        return True
+    return len(short) >= 5 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.84
+
+
+def _overlap(want: set[str], have: set[str]) -> int:
+    return sum(1 for w in want if any(_same(w, h) for h in have))
+
+
 def find_open(ref) -> list[dict]:
     """Items matching `ref`: an id ('#12', '12', 12) or words from an open item's title or notes
-    ('the demo', 'go links', 'PRX-558'). One entry = a match; several = ambiguous, best first."""
-    ref = str(ref).strip()
-    m = re.fullmatch(r"#?(\d+)", ref)
+    ('the demo', 'go links', 'PRX-558', 'setup linux desktop for dev'). Wording doesn't have to be exact.
+    One entry = a match; several = ambiguous, best first."""
+    ref = str(ref).strip().strip("\"'“”‘’")
+    m = re.fullmatch(r"(?:(?:item|task|reminder|event|deadline|number|no\.?|id)\s*)?#?\s*(\d+)", ref, re.I)
     if m:
         item = get_item(int(m[1]))
         return [item] if item and not item.get("deleted_at") else []
+    m = re.match(r"#(\d+)\b", ref)  # "#12 Buy stamps": the id wins over the words after it
+    if m:
+        item = get_item(int(m[1]))
+        if item and not item.get("deleted_at"):
+            return [item]
     want = _words(ref)
     if not want:
         return []
+    squashed = re.sub(r"[^a-z0-9]", "", ref.lower())
     scored = []
     for r in conn.execute("SELECT * FROM items WHERE done=0 AND deleted_at IS NULL"):
         title, notes = _words(r["title"]), _words(r["notes"] or "")
-        score = len(want & title) + 0.5 * len(want & (notes - title))
-        if ref.lower() in r["title"].lower():
-            score += len(want)  # the whole phrase appears in the title
+        score = _overlap(want, title) + 0.5 * _overlap(want - title, notes - title)
+        flat_title = re.sub(r"[^a-z0-9]", "", r["title"].lower())
+        if ref.lower() in r["title"].lower() or (len(squashed) >= 4 and squashed in flat_title):
+            score += len(want)  # the whole phrase appears in the title ("setup" matches "Set up")
         if score >= max(1.0, len(want) / 2):
             scored.append((score, dict(r)))
     scored.sort(key=lambda s: -s[0])
     if scored and (len(scored) == 1 or scored[0][0] > scored[1][0]):
         return [scored[0][1]]  # a clear winner
     return [item for score, item in scored if score == scored[0][0]]
+
+
+def find_done(ref) -> dict | None:
+    """A finished item an id or title points at (so "close 14" twice says "already done" instead of "not found")."""
+    ref = str(ref).strip()
+    m = re.fullmatch(r"#?\s*(\d+)", ref)
+    if m:
+        item = get_item(int(m[1]))
+        return item if item and item["done"] and not item.get("deleted_at") else None
+    want = _words(ref)
+    if not want:
+        return None
+    for r in conn.execute("SELECT * FROM items WHERE done=1 AND deleted_at IS NULL ORDER BY done_at DESC LIMIT 200"):
+        if _overlap(want, _words(r["title"])) >= max(1, len(want) * 0.75):
+            return dict(r)
+    return None
+
+
+def find_duplicate(title: str, kind: str, due_at: str | None) -> dict | None:
+    """An open item that is the same thing (same title, kind and time), so a repeated request doesn't add it twice."""
+    flat = lambda x: re.sub(r"[^a-z0-9]", "", (x or "").lower())  # noqa: E731
+    for r in conn.execute("SELECT * FROM items WHERE done=0 AND deleted_at IS NULL AND kind=?", (kind,)):
+        if flat(r["title"]) == flat(title) and (r["due_at"] or None) == (due_at or None):
+            return dict(r)
+    return None
 
 
 def relative(ts: str | None) -> str:

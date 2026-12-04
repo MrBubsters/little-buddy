@@ -10,9 +10,8 @@ without touching your real data.
 import asyncio
 import sys
 
-from core import agent, scheduler, skills
+from core import router, scheduler, skills
 from core.app import app
-from core.skills import Forward
 from core.tools import ToolContext
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -24,14 +23,10 @@ async def _notify(text: str):
 
 
 async def handle(text: str, ctx: ToolContext) -> str:
-    result = await skills.run_command(text, ctx)
-    if isinstance(result, str):
-        return result
-    if isinstance(result, Forward):
-        text = result.text
-    for _, fn in skills.hooks("preprocess"):
-        text = fn(text, ctx, {"reply_to": None})
-    return await agent.chat(text, ctx)
+    ctx.extra.pop("pending", None)
+    reply = await router.handle(text, ctx, {"reply_to": None}) or ""
+    asked = router.pending_text(ctx)
+    return (reply + "\n" + asked).strip() if asked else reply
 
 
 async def main(argv: list[str]):

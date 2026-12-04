@@ -135,10 +135,39 @@ python3 buddyctl.py continue 3 "Also handle lava"
 model and queues the ticket directly. Results are still announced on Discord. The API is plain HTTP with a
 bearer token: keep it on your LAN or behind an SSH tunnel.
 
+## Threads, results and PR actions
+
+- **A thread per ticket.** Opening a ticket starts a Discord thread named after it. `queued`, `running`, the
+  result, PR reviews, comments and CI changes all land there. Anything you write in that thread is about that
+  ticket: `status`, `merge`, `close pr`, `discard`, `cancel`, and any other text is a follow-up the agent
+  picks up on the same branch with its earlier context (e.g. "address the review comment about naming").
+- **Issue and test command.** "fix the retry bug in issue #18 and run pytest" passes the issue's text to the
+  agent and makes `pytest` the acceptance check. Well-known test commands (pytest, npm test, cargo test,
+  make test, …) are re-run by the assistant itself in the worktree, so the pass/fail in the report is observed,
+  not claimed. Anything else is left to the agent's own report.
+- **Structured result.** Each run stores `status`, `summary`, `files_changed`, `diff_stats`, `test_results`
+  and `pr_url` (also in `GET /tickets/<n>`), and keeps its full output (`stream.jsonl`, `stderr.log`),
+  `diff.patch`, `test.log` and `result.json` under `data/artifacts/ticket-<n>/run-<m>/` (`!artifacts <n>`).
+- **Buttons under a result:** *Merge PR*, *Close PR*, *Discard branch*. Each asks for confirmation first, as do
+  `!merge <n>`, `!closepr <n>`, `!discard <n>` and asking in words. Nothing is merged, closed or deleted
+  without your yes.
+- **GitHub webhook (optional).** PRs are checked every `AGENT_PR_SYNC_MINUTES`. For instant updates, set
+  `GITHUB_WEBHOOK_SECRET` and point a repository webhook (content type JSON; events: pull requests, reviews,
+  issue comments, check suites) at `https://<your-host>/webhooks/github`. Requests are verified with
+  GitHub's HMAC signature. The API listens on `API_HOST:API_PORT`, so this needs a reverse proxy or tunnel.
+- **Isolation.** Each ticket works in its own git worktree with a wall-clock timeout, a per-run and a monthly
+  budget and the worker's permission mode. There is no container: the worker runs as the bot's user.
+
 ## Settings
 
 | Setting | Meaning |
 |---|---|
+| `AGENT_THREADS` | A Discord thread per ticket (default on). |
+| `AGENT_ARTIFACTS` | Where run output, diffs and test logs are kept (default `data/artifacts`; empty = off). |
+| `AGENT_MERGE_METHOD` | `merge`, `squash` or `rebase` for a confirmed merge. |
+| `AGENT_VERIFY_TIMEOUT` | Seconds the assistant's own re-run of the test command may take. |
+| `GITHUB_WEBHOOK_SECRET` | Enables `POST /webhooks/github`. |
+| `HARNESS_MODEL` / `HARNESS_LLM_URL` | A local coding model as worker tier `local` (through OpenCode). |
 | `AGENT_REPOS` | `name=path,…`. Only these; the model picks a name, never a path. Empty = skill off. |
 | `AGENT_NEW_PROJECTS` | Folder where tickets without a repository start a new local git project. Empty = such tickets are refused. |
 | `CLAUDE_PATH` | The CLI binary. Default: `~/.local/bin/claude` if present. |
