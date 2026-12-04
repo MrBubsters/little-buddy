@@ -12,8 +12,6 @@ Every PR title has this form:
 ```
 
 - **type** is required, lowercase, from the table below.
-- **scope** is optional, lowercase, and names the part of the code the change is in (see "Scopes" below).
-  Leave it out when the change spans the whole project.
 - **summary**: imperative mood ("add", not "added" or "adds"), starts lowercase, no period at the end.
   Describe what the change does, not who asked for it: no ticket numbers, bot names or "as requested".
 - The whole title is **72 characters or fewer**.
@@ -98,11 +96,6 @@ open an issue for it instead of fixing it in the same PR.
 ## This repository: little-buddy
 
 Python 3 Discord assistant (`bot.py`, `core/`, `skills/`, `tests/`).
-
-### Scopes
-
-`agent`, `router`, `llm`, `tools`, `db`, `api`, `discord`, `cli`, `config`, `deploy`, and one per skill:
-`planner`, `delegate`, `checkins`, `jobs`, `memory`, `system`, `utilities`, `web`.
 
 ### Naming (Python)
 
