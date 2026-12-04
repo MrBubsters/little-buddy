@@ -39,6 +39,7 @@ means its tier ({_TIER_LIST}).
 - Follow-ups and answers to an agent's question: continue_ticket, not a new ticket.
 - issue / verify: only the issue number or test command {{owner}} named ("run pytest" -> 'pytest').
 - merge_pr, close_pr, discard_ticket always ask {{owner}} first: say it's waiting for their OK, never that it's done.
+- archive_ticket_thread hides a ticket's Discord thread (reversible); only when {{owner}} asks.
 - Give the ticket number and `!cancel <n>`; don't promise how long it takes."""
 
 
@@ -252,6 +253,32 @@ async def discard_ticket(ticket: int) -> str:
     return await runner.discard(int(ticket))
 
 
+def _archive_after_reply(t: dict, ctx: ToolContext) -> str:
+    """Archive the thread this reply is going to, once the reply is posted (posting would reopen it)."""
+    async def archive():
+        await runner.archive_thread(store.get_task(t["id"]), "asked", note=False)
+    ctx.extra.setdefault("after_reply", []).append(archive)
+    busy = (f" Ticket #{t['id']} is still {t['status']}: its next update reopens the thread."
+            if t["status"] in store.TASK_ACTIVE else "")
+    return (f"🗄️ Archiving this thread (hidden from the channel, not deleted). Reply here any time to reopen it; "
+            f"`!ticket {t['id']}` shows the ticket.{busy}")
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, aliases=_TICKET_ALIASES)
+async def archive_ticket_thread(ticket: int, ctx: ToolContext = None) -> str:
+    """Archive (hide, not delete) a ticket's Discord thread. Any reply in it reopens it; the ticket is unchanged."""
+    t = _asked_about({"ticket": ticket}, ctx)
+    if not t:
+        return f"Error: no ticket #{ticket}."
+    if not t.get("thread_id"):
+        return f"Ticket #{t['id']} has no thread."
+    if t.get("thread_archived"):
+        return f"Ticket #{t['id']}'s thread is already archived."
+    if ctx and ctx.extra.get("thread_id") == t["thread_id"]:
+        return _archive_after_reply(t, ctx)
+    return await runner.archive_thread(t, "asked")
+
+
 def detail(t: dict) -> str:
     lines = [store.describe(t, runner.LIVE.get(t["id"]))]
     live = runner.LIVE.get(t["id"])
@@ -291,6 +318,10 @@ _THREAD_INTENTS = (
     (re.compile(r"(?:please\s+)?(?:discard|scrap|throw (?:it|this) away|delete (?:the |this )?branch|bin it|"
                 r"drop (?:it|this))(?: (?:it|this|the branch|everything))?\W*", re.I), "discard"),
     (re.compile(r"(?:please\s+)?(?:cancel|stop|abort|halt|kill)(?: (?:it|this|the run|the ticket))?\W*", re.I), "cancel"),
+    (re.compile(r"(?:(?:ok|okay|great|thanks|thank you|cool|perfect)[\s,.!]+)*(?:please\s+)?"
+                r"(?:(?:archive|close|hide|tidy up|clean up|put away)(?: (?:the|this|this ticket'?s?))? thread|"
+                r"archive(?: (?:it|this))?|(?:we'?re |i'?m |all )?done here|that'?s all(?: for (?:now|this))?)\W*", re.I),
+     "archive"),
 )
 
 
@@ -308,12 +339,16 @@ async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | N
         return "Only the owner can direct a ticket."
     n, text = t["id"], text.strip()
     ctx.extra["ticket_chosen"] = n  # "merge it" here means this ticket
+    if t.get("thread_archived"):
+        store.set_thread_archived(n, False)  # writing in it reopened it
     intent = next((name for rx, name in _THREAD_INTENTS if rx.fullmatch(text)), None)
     ctx.extra.setdefault("user_text", text)
     if intent == "status":
         return await ticket_status(n)
     if intent == "cancel":
         return await runner.cancel(n)
+    if intent == "archive":
+        return _archive_after_reply(t, ctx)
     if intent in ("merge", "close", "discard"):
         from core.tools import REGISTRY
         name = {"merge": "merge_pr", "close": "close_pr", "discard": "discard_ticket"}[intent]
@@ -405,6 +440,21 @@ async def _closepr_cmd(args: str, ctx) -> str:
 @command("!discard", "throw a ticket's branch and PR away (asks you to confirm): `!discard <n>`")
 async def _discard_cmd(args: str, ctx) -> str:
     return await _gated("discard_ticket", args, ctx)
+
+
+@command("!archive", "archive ticket threads: `!archive <n>`, or `!archive all` for every finished or idle one")
+async def _archive_cmd(args: str, ctx) -> str:
+    if args.strip().lower() in ("all", "done", "finished", "old"):
+        done = await runner.sweep_threads(everything=True, limit=50)
+        kept = [t for t in store.open_threads() if not runner.archivable(t, everything=True)]
+        tail = (f"\n-# Left open ({len(kept)}): " + ", ".join(f"#{t['id']} {t['status'].replace('_', ' ')}" for t in kept)
+                + " (still running, waiting for review, or waiting for your OK)") if kept else ""
+        return ("\n".join(done) or "No ticket thread needed archiving.") + tail
+    n = _num(args)
+    if not n:
+        return "Usage: `!archive <ticket number>` or `!archive all`"
+    ctx.extra["ticket_chosen"] = n
+    return await archive_ticket_thread(n, ctx)
 
 
 @command("!artifacts", "where a ticket's full output, diff and test log are kept: `!artifacts <n>`")
@@ -538,3 +588,4 @@ async def on_tick() -> None:
     if _enabled():
         await runner.tick()
         await runner.maybe_sync_prs()
+        await runner.maybe_sweep_threads()

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _tmp = tempfile.mkdtemp()
@@ -459,7 +460,12 @@ class SpecTest(DelegateTest):
         async def thread(name, text, area):
             self.threads.append((name, text))
             return 9000 + len(self.threads)
-        app.attach("test", notify, thread=thread)
+        self.archived = []
+
+        async def archive(thread_id):
+            self.archived.append(thread_id)
+            return None
+        app.attach("test", notify, thread=thread, archive=archive)
         self.gh = []
 
         async def fake_gh_run(cwd, *args, timeout=30):
@@ -611,7 +617,7 @@ class SpecTest(DelegateTest):
         final = [p for p in self.posts if p.get("thread") == 9001][-1]
         self.assertIn("📋 Ticket", final["text"])
         self.assertIn("answered", final["text"])
-        self.assertEqual(final.get("actions") or [], [])            # no merge / discard buttons
+        self.assertEqual([a["label"] for a in final.get("actions") or []], ["Archive thread"])  # no merge / discard
         self.assertFalse(os.path.isdir(t["worktree"]))             # the read-only checkout is gone
         repo_branches = subprocess.run(["git", "branch", "--list", "*check-demo*"], cwd=_repo,
                                        capture_output=True, text=True).stdout
@@ -711,6 +717,90 @@ class SpecTest(DelegateTest):
         run(drain())
         argv = calls()[-1]["argv"]
         return argv[argv.index("--append-system-prompt") + 1]
+
+    def _age(self, task_id, seconds):
+        stamp = (datetime.fromisoformat(store.ts()) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        db.conn.execute("UPDATE agent_tasks SET updated_at=? WHERE id=?", (stamp, task_id))
+        db.conn.commit()
+
+    def test_finished_ticket_threads_are_archived_safely(self):
+        from core import confirm
+        a = self.delegate()
+        b = self.delegate(objective=OBJECTIVE + " Second: the lighthouse beam.")
+        c = self.delegate(objective=OBJECTIVE + " Third: the harbour crane.")
+        run(drain())
+        ids = {t: store.get_task(t)["thread_id"] for t in (a["id"], b["id"], c["id"])}
+        store.update_task(a["id"], status="merged")
+        store.update_task(b["id"], status="completed")
+        # c stays awaiting_review: its PR is waiting for the owner.
+        self.assertEqual(run(runner.sweep_threads()), [])            # just merged: give the last messages time
+        self._age(a["id"], 600)
+        self._age(b["id"], 3600)
+        self._age(c["id"], 10 * 86400)
+        out = run(runner.sweep_threads())
+        self.assertEqual(self.archived, [ids[a["id"]]])               # merged: yes; completed 1h ago, PR waiting: no
+        self.assertIn("Archived ticket", out[0])
+        note = [p for p in self.posts if p.get("thread") == ids[a["id"]]][-1]
+        self.assertIn("PR is merged", note["text"])
+        self.assertIn("Reply here any time to reopen it", note["text"])
+        self.assertEqual(run(runner.sweep_threads()), [])            # once
+        self._age(b["id"], 25 * 3600)
+        run(runner.sweep_threads())
+        self.assertEqual(self.archived[-1], ids[b["id"]])            # idle a day: archived too
+        # A ticket waiting for the owner's OK keeps its thread, whatever its status.
+        store.update_task(c["id"], status="pr_closed")
+        self._age(c["id"], 10 * 86400)
+        run(REGISTRY.run("discard_ticket", {"ticket": c["id"]}, ToolContext(conversation="main")))
+        self.assertEqual(len(confirm.pending()), 1)
+        run(runner.sweep_threads(everything=True))
+        self.assertNotIn(ids[c["id"]], self.archived)
+        # News for an archived ticket reopens it.
+        run(runner._notify(store.get_task(a["id"]), "PR reopened"))
+        self.assertIsNone(store.get_task(a["id"])["thread_archived"])
+
+    def test_archive_on_request(self):
+        t = self.delegate()
+        run(drain())
+        thread = store.get_task(t["id"])["thread_id"]
+        # In the thread: the reply is posted first, then the thread is archived (posting would reopen it).
+        ctx = ToolContext(extra={"thread_id": thread})
+        out = run(delegate.thread_message(thread, "thanks, archive this thread", ctx))
+        self.assertIn("Archiving this thread", out)
+        self.assertEqual(self.archived, [])
+        for action in ctx.extra.pop("after_reply"):
+            run(action())
+        self.assertEqual(self.archived, [thread])
+        self.assertTrue(store.get_task(t["id"])["thread_archived"])
+        # Writing in it again reopens it.
+        run(delegate.thread_message(thread, "status", ToolContext()))
+        self.assertIsNone(store.get_task(t["id"])["thread_archived"])
+        # From the main channel: by number only when the owner named it.
+        refused = run(REGISTRY.run("archive_ticket_thread", {"ticket": t["id"]},
+                                   ToolContext(extra={"user_text": "clean up the calendar"})))
+        self.assertIn("didn't name ticket", refused)
+        out = run(skills.run_command(f"!archive {t['id']}", ToolContext()))
+        self.assertIn("Archived ticket", out)
+        self.assertIn("Archived as asked", self.posts[-1]["text"])
+        self.assertIn("already archived", run(skills.run_command(f"!archive {t['id']}", ToolContext())))
+
+    def test_archive_all_leaves_work_in_progress(self):
+        done = self.delegate()
+        run(drain())
+        store.update_task(done["id"], status="failed")
+        busy = self.delegate(objective=OBJECTIVE + " Another: the lighthouse beam.")   # queued
+        out = run(skills.run_command("!archive all", ToolContext()))
+        self.assertIn(f"Archived ticket #{done['id']}", out)
+        self.assertIn(f"#{busy['id']} queued", out)
+        self.assertEqual(self.archived, [store.get_task(done["id"])["thread_id"]])
+
+    def test_archive_thread_button_where_nothing_waits(self):
+        t = self.delegate()
+        run(drain())
+        store.update_task(t["id"], status="completed")
+        labels = [a["label"] for a in runner.next_actions(store.get_task(t["id"]))]
+        self.assertIn("Archive thread", labels)
+        store.update_task(t["id"], status="awaiting_review")
+        self.assertNotIn("Archive thread", [a["label"] for a in runner.next_actions(store.get_task(t["id"]))])
 
     def test_thread_replies_drive_the_ticket(self):
         from core import confirm, router

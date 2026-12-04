@@ -31,7 +31,11 @@ async def target(area: str = "main", thread: int | None = None) -> discord.abc.M
     """Where an area's messages go: the given thread, else its channel, else the main channel, else your DMs."""
     if thread:
         try:
-            return bot.get_channel(int(thread)) or await bot.fetch_channel(int(thread))
+            found = bot.get_channel(int(thread)) or await bot.fetch_channel(int(thread))
+            if isinstance(found, discord.Thread) and found.archived and not found.locked:
+                with contextlib.suppress(discord.HTTPException):  # news for an archived ticket reopens its thread
+                    await found.edit(archived=False)
+            return found
         except discord.HTTPException as e:  # deleted, or the bot lost access: the channel still gets the news
             print(f"[discord] thread {thread} unavailable ({e.__class__.__name__}); using the channel")
     channel_id = areas.channel(areas.resolve(area))
@@ -123,13 +127,15 @@ async def on_interaction(interaction: discord.Interaction):
             tool, ref = parts[2], int(parts[3])
             # The owner pressed this ticket's own button: they chose it (the confirmation still follows).
             ctx = ToolContext(conversation="main", area="main", speaker=actor, is_owner=True, frontend="discord",
-                              extra={"ticket_chosen": ref})
+                              extra={"ticket_chosen": ref, "thread_id": interaction.channel_id
+                                     if isinstance(interaction.channel, discord.Thread) else None})
             result = await REGISTRY.run(tool, {"ticket": ref}, ctx)
             asked = ctx.extra.get("pending", [])
             if not asked:
                 await send(interaction.channel, result)
             for a in asked:
                 await ask_confirmation(interaction.channel, a)
+            await after_reply(ctx)
     except Exception as e:  # noqa: BLE001
         print(f"[discord] button {cid} failed: {e!r}")
         with contextlib.suppress(discord.HTTPException):
@@ -155,6 +161,34 @@ async def open_thread(name: str, text: str, area: str = "main") -> int | None:
     starter = await channel.send(text[:LIMIT])
     thread = await starter.create_thread(name=name[:95], auto_archive_duration=10080)
     return thread.id
+
+
+async def archive_thread(thread_id: int) -> str | None:
+    """Archive one of the bot's threads: hidden from the channel, kept, reopened by any reply. Never locked."""
+    try:
+        thread = bot.get_channel(thread_id) or await bot.fetch_channel(thread_id)
+    except discord.NotFound:
+        return None  # already gone: nothing left to tidy
+    if not isinstance(thread, discord.Thread):
+        return "that is not a thread"
+    if thread.owner_id and bot.user and thread.owner_id != bot.user.id:
+        return "the bot didn't open that thread, so it leaves it alone"
+    if thread.archived:
+        return None
+    try:
+        await thread.edit(archived=True)
+    except discord.Forbidden:
+        return "Discord refused (the bot needs the Manage Threads permission for this thread)"
+    return None
+
+
+async def after_reply(ctx: ToolContext) -> None:
+    """Actions that must wait until the reply is posted (archiving the thread the reply went to)."""
+    for action in ctx.extra.pop("after_reply", []):
+        try:
+            await action()
+        except Exception as e:  # noqa: BLE001
+            print(f"[discord] after-reply action failed: {e!r}")
 
 
 def health() -> dict:
@@ -223,6 +257,7 @@ async def on_message(message: discord.Message):
     ctx = ToolContext(conversation=area if is_owner else f"guest-{message.author.id}",
                       speaker=message.author.display_name, is_owner=is_owner, mode="text", frontend="discord",
                       area=area)
+    ctx.extra["thread_id"] = thread_id  # the thread the reply goes to (None in a channel)
     meta = {"reply_to": message.reference.message_id if message.reference else None,
             "thread_id": thread_id, "message_id": message.id}
     async with contextlib.AsyncExitStack() as stack:
@@ -239,6 +274,7 @@ async def on_message(message: discord.Message):
             await send(message.channel, reply)
         for action in ctx.extra.get("pending", []):
             await ask_confirmation(message.channel, action)
+        await after_reply(ctx)
     except discord.HTTPException as e:
         print(f"[discord] couldn't send the reply: {e!r}")
         db.audit("discord:send-failed", text[:200], repr(e)[:300], ok=False, conversation=ctx.conversation)
@@ -249,5 +285,5 @@ if __name__ == "__main__":
         raise SystemExit("Set DISCORD_TOKEN and OWNER_ID in .env (see .env.example).")
     skills.load()
     print(f"[skills] loaded: {', '.join(skills.SKILLS)}")
-    app.attach("discord", notify, thread=open_thread, health=health)
+    app.attach("discord", notify, thread=open_thread, health=health, archive=archive_thread)
     bot.run(config.DISCORD_TOKEN)

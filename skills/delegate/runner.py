@@ -75,7 +75,74 @@ stopped until the original objective is complete and reported as usual. Original
 
 async def _notify(task: dict, text: str, **opts):
     """Tell the owner about a ticket: in its thread when it has one, else in the main channel."""
+    if task.get("thread_id") and store.get_task(task["id"]).get("thread_archived"):
+        store.set_thread_archived(task["id"], False)  # posting reopens the thread (bot.target unarchives it)
     return await app.notify(text, "main", thread=task.get("thread_id"), **opts)
+
+
+# ---------- tidying up ticket threads ----------
+THREAD_DONE = ("merged", "closed")              # nothing more will happen: archive shortly after
+THREAD_KEEP = (*store.TASK_ACTIVE, "awaiting_review")  # work in progress, or a PR waiting for the owner
+THREAD_GRACE_S = 120                           # let the last messages and buttons land first
+_last_sweep = 0.0
+
+
+def _waiting_on_owner(task_id: int) -> bool:
+    from core import confirm
+    return any(int((a.get("args") or {}).get("ticket") or 0) == task_id for a in confirm.pending())
+
+
+def thread_note(t: dict, why: str) -> str:
+    reason = {"merged": "Its PR is merged", "closed": "The ticket is closed",
+              "idle": f"No activity for {config.AGENT_THREAD_IDLE_HOURS:g}h", "asked": "Archived as asked"}[why]
+    return (f"🗄️ {reason}, so this thread is archived (hidden from the channel, not deleted). Reply here any time "
+            f"to reopen it; `!ticket {t['id']}` shows the ticket.")
+
+
+async def archive_thread(t: dict, why: str, note: bool = True) -> str:
+    """Archive a ticket's thread, optionally after a closing note in it. Returns what happened."""
+    if not t.get("thread_id"):
+        return f"Ticket #{t['id']} has no thread."
+    if note:
+        await app.notify(thread_note(t, why), "main", thread=t["thread_id"], mention=False)
+    err = await app.archive_thread(t["thread_id"])
+    if err:
+        db.audit("ticket:thread-archive", {"ticket": t["id"], "thread": t["thread_id"], "why": why}, err, ok=False)
+        return f"Error: couldn't archive ticket #{t['id']}'s thread: {err}."
+    store.set_thread_archived(t["id"], True)
+    db.audit("ticket:thread-archive", {"ticket": t["id"], "thread": t["thread_id"], "why": why}, "archived")
+    return f"Archived ticket #{t['id']}'s thread <#{t['thread_id']}>. A reply there reopens it."
+
+
+def archivable(t: dict, everything: bool = False) -> str | None:
+    """Why a ticket's thread can be archived now ('merged' / 'closed' / 'idle'), or None to leave it open."""
+    if not t.get("thread_id") or t.get("thread_archived") or t["status"] in THREAD_KEEP or _waiting_on_owner(t["id"]):
+        return None
+    quiet = (datetime.fromisoformat(store.ts()) - datetime.fromisoformat(t["updated_at"])).total_seconds()
+    if t["status"] in THREAD_DONE:
+        return t["status"] if quiet >= THREAD_GRACE_S or everything else None
+    if everything or (config.AGENT_THREAD_IDLE_HOURS > 0 and quiet >= config.AGENT_THREAD_IDLE_HOURS * 3600):
+        return "idle"
+    return None
+
+
+async def sweep_threads(everything: bool = False, limit: int = 10) -> list[str]:
+    """Archive the threads of finished or idle tickets (`everything`: all that aren't still in use)."""
+    done = []
+    for t in store.open_threads():
+        why = archivable(t, everything)
+        if why and len(done) < limit:
+            done.append(await archive_thread(t, why))
+    return done
+
+
+async def maybe_sweep_threads() -> None:
+    global _last_sweep
+    if time.monotonic() - _last_sweep < 300:
+        return
+    _last_sweep = time.monotonic()
+    for line in await sweep_threads():
+        print(f"[delegate] {line}")
 
 
 async def ensure_thread(task: dict) -> dict:
@@ -368,10 +435,14 @@ def next_actions(t: dict) -> list[dict]:
         return [{"label": "Merge PR", "tool": "merge_pr", "args": {"ticket": t["id"]}, "style": "success"},
                 {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"},
                 {"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
+    out = []
     if (t["status"] in ("completed", "failed", "cancelled", "pr_closed") and not store.is_new_project(t)
             and t["worktree"] and t.get("branch")):
-        return [{"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
-    return []
+        out.append({"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"})
+    if t.get("thread_id") and t["status"] in ("completed", "failed", "cancelled", "pr_closed"):
+        out.append({"label": "Archive thread", "tool": "archive_ticket_thread", "args": {"ticket": t["id"]},
+                    "style": "secondary"})
+    return out
 
 
 def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = None) -> str:
