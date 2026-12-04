@@ -554,6 +554,33 @@ class SpecTest(DelegateTest):
         run(confirm.resolve(ctx.extra["pending"][0]["id"], True, "Sam"))
         self.assertEqual(store.get_task(t2["id"])["status"], "pr_closed")
 
+    def test_no_ticket_status_skips_the_confirmation(self):
+        """A "closed" ticket can still have an open PR and a branch: acting on it must ask like any other."""
+        from core import confirm
+        t = self.delegate()
+        run(drain())
+        for status in ("closed", "pr_closed", "completed", "failed", "cancelled", "awaiting_review"):
+            store.update_task(t["id"], status=status)
+            for name in ("merge_pr", "close_pr", "discard_ticket"):
+                out = run(REGISTRY.run(name, {"ticket": t["id"]}, ToolContext()))
+                self.assertTrue(out.startswith(confirm.PREFIX), (status, name, out))
+        self.assertEqual(self.gh, [])
+        self.assertTrue(os.path.isdir(store.get_task(t["id"])["worktree"]))
+
+    def test_a_ticket_the_user_never_named_is_refused(self):
+        from core import confirm
+        t = self.delegate()
+        run(drain())
+        for said in ("delete the Confirm test event", f"delete my {t['id']} pm meeting"):
+            ctx = ToolContext(extra={"user_text": said})
+            out = run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ctx))
+            self.assertIn("didn't name ticket", out)
+            self.assertNotIn("pending", ctx.extra)
+        for said in (f"discard ticket {t['id']}", f"throw away #{t['id']}", "close PR 7"):
+            out = run(REGISTRY.run("discard_ticket", {"ticket": t["id"]}, ToolContext(extra={"user_text": said})))
+            self.assertTrue(out.startswith(confirm.PREFIX), (said, out))
+        self.assertEqual(self.gh, [])
+
     def test_thread_replies_drive_the_ticket(self):
         from core import confirm, router
         t = self.delegate()

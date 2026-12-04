@@ -178,27 +178,44 @@ def _pr_line(t: dict) -> str:
     return (" " + "; ".join(bits) + ".") if bits else ""
 
 
+def _asked_about(args: dict, ctx: ToolContext) -> dict | None:
+    """The ticket a merge / close / discard names. In a typed or spoken request the user must have named it
+    (ticket or PR number), or be writing in its thread: a number the model picked on its own is refused."""
+    n = int(args.get("ticket") or 0)
+    t = store.get_task(n)
+    said = str(ctx.extra.get("user_text") or "") if ctx else ""
+    if said and ctx.extra.get("ticket_thread") != n:
+        pr = re.search(r"/pull/(\d+)", (t or {}).get("pr_url") or "")
+        numbers = "|".join([str(n)] + ([pr[1]] if pr else []))
+        if not re.search(rf"(?:\b(?:ticket|pr|pull request|merge|discard)\s*(?:number\s*)?#?|#)\s*(?:{numbers})\b", said, re.I):
+            raise ValueError(f"{config.owner()} didn't name ticket #{n}. Nothing was done. If their message is about a "
+                             f"coding ticket, ask which one; if it is about an event or task, this is the wrong tool.")
+    return t
+
+
+# These ask whenever the action behind them would do anything at all. Each returns None only where the call
+# itself refuses: a status like "closed" can still have an open PR and a branch to lose.
 def _confirm_merge(args: dict, ctx: ToolContext) -> str | None:
-    t = store.get_task(int(args.get("ticket") or 0))
-    if not t or not t["pr_url"] or t["status"] not in store.TASK_PR:
-        return None  # nothing to ask about: the call itself explains why
+    t = _asked_about(args, ctx)
+    if not t or not t["pr_url"] or t["status"] == "merged" or t["status"] in store.TASK_ACTIVE:
+        return None
     return (f"Merge {t['pr_url']} (ticket #{t['id']}, {t['repository']}) with a {config.AGENT_MERGE_METHOD} "
             f"commit?{_pr_line(t)}")
 
 
 def _confirm_close(args: dict, ctx: ToolContext) -> str | None:
-    t = store.get_task(int(args.get("ticket") or 0))
-    if not t or not t["pr_url"] or t["status"] in ("merged", "closed", "pr_closed"):
+    t = _asked_about(args, ctx)
+    if not t or not t["pr_url"] or t["status"] == "merged":
         return None
     return f"Close {t['pr_url']} (ticket #{t['id']}, {t['repository']}) without merging?"
 
 
 def _confirm_discard(args: dict, ctx: ToolContext) -> str | None:
-    t = store.get_task(int(args.get("ticket") or 0))
-    if not t or t["status"] in store.TASK_ACTIVE or t["status"] in ("merged", "closed") or store.is_new_project(t):
+    t = _asked_about(args, ctx)
+    if not t or t["status"] in store.TASK_ACTIVE or t["status"] == "merged" or store.is_new_project(t):
         return None
-    return (f"Discard ticket #{t['id']} ({t['repository']})? This closes its PR, deletes branch `{t['branch']}` and "
-            f"removes its worktree. The work is gone for good.")
+    return (f"Discard ticket #{t['id']} ({t['repository']})? This closes its PR if open, deletes branch "
+            f"`{t['branch']}` and removes its worktree. The work is gone for good.")
 
 
 @tool(writes=True, owner_only=True, enabled=_enabled, confirm=_confirm_merge, aliases=_TICKET_ALIASES)
@@ -274,6 +291,7 @@ async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | N
     if not ctx.is_owner:
         return "Only the owner can direct a ticket."
     n, text = t["id"], text.strip()
+    ctx.extra["ticket_thread"] = n  # "merge it" here means this ticket
     intent = next((name for rx, name in _THREAD_INTENTS if rx.fullmatch(text)), None)
     ctx.extra.setdefault("user_text", text)
     if intent == "status":

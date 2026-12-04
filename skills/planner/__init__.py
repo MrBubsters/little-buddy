@@ -556,7 +556,9 @@ _THAT_CMD = re.compile(
 _DELEGATION = re.compile(r"\b(agent|agents|ticket|tickets|repo|repository|pr|prs|pull request|branch|worker|codebase|"
                          r"commit|merge|deploy)\b", re.I)
 _PLANNER_ASK = re.compile(
-    r"\W*(?:please\s+|can you\s+|could you\s+)?(?:remind me\b|(?:add|create|make|set|schedule|put|book|log)\b.{0,50}"
+    r"\W*(?:please\s+|can you\s+|could you\s+)?(?:remind me\b|"
+    r"(?:delete|remove|cancel|move|reschedule|push|change|update)\b.{0,60}"
+    r"\b(?:task|reminder|event|deadline|appointment|meeting)\b|(?:add|create|make|set|schedule|put|book|log)\b.{0,50}"
     r"\b(?:task|reminder|event|deadline|appointment|todo|to-do|meeting)\b|"
     r"what(?:'s| is| do i have)\s+(?:on\s+)?(?:my\s+)?(?:agenda|schedule|calendar|plate|todo list|to-do list)\b)", re.I)
 
