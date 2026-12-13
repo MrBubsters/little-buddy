@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from dotenv import dotenv_values, find_dotenv
+
 import config
 
 PROCESSES: dict[int, asyncio.subprocess.Process] = {}  # key -> live process, so a run can be stopped
@@ -60,13 +62,37 @@ class Outcome:
         }.get(self.error_kind or "", "")
 
 
+# The assistant's own credentials (config.py, .env.example). Never passed to a child, wherever they were set.
+SECRETS = ("DISCORD_TOKEN", "API_TOKEN", "BUDDY_TOKEN", "GITHUB_WEBHOOK_SECRET", "LLM_API_KEY", "GCAL_CREDENTIALS",
+           "GCAL_TOKEN")
+# Of the settings in .env, only the credentials workers use are passed on: provider keys for OpenCode and Claude
+# Code (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) and GitHub tokens for gh and git. Every other .env setting is the
+# assistant's own, so one added later stays out of the child without being listed here.
+_WORKER_KEY = re.compile(r"[A-Z0-9_]+_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|"
+                         r"GITHUB_ENTERPRISE_TOKEN")
+
+
+def _find_withheld_names() -> set[str]:
+    """Variables a child must not get: the .env settings config.py loaded (found the same way, by walking up to
+    the project folder), except worker credentials, and the assistant's secrets."""
+    try:
+        names = set(dotenv_values(find_dotenv()))
+    except (OSError, ValueError) as e:
+        print(f"[delegate] can't read .env to keep its settings from workers: {e!r}")
+        names = set()
+    return {name for name in names if not _WORKER_KEY.fullmatch(name)} | set(SECRETS)
+
+
 def environment() -> dict:
-    """The service's environment plus the tool paths a login shell would have (claude, node via nvm)."""
+    """The service's environment without the assistant's own settings and secrets, plus the tool paths a login
+    shell would have (claude, node via nvm). Workers, reviews and the commands run in a worktree all use it."""
     env = dict(os.environ)
+    for name in _find_withheld_names():
+        env.pop(name, None)
     env.pop("CLAUDECODE", None)  # don't look like a nested session
     home = os.path.expanduser("~")
     extra = [os.path.join(home, ".local", "bin"), *sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin")), reverse=True)]
-    env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
+    env["PATH"] = os.pathsep.join([*extra, os.environ.get("PATH", "")])
     return env
 
 
@@ -122,6 +148,8 @@ def command(*, model: str, budget_usd: float, system_prompt: str, resume: str | 
 
 
 def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> str | None:
+    if not is_error and exit_code == 0:
+        return None  # a finished run: words in its summary ("expired session", "rate limit") are not its error
     blob = f"{text}\n{stderr}"
     if _AUTH.search(blob):
         return "auth"
@@ -129,9 +157,9 @@ def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> s
         return "limit"
     if _BUDGET.search(blob):
         return "budget"
-    if (is_error or exit_code) and TRANSIENT.search(blob):
+    if TRANSIENT.search(blob):
         return "transient"
-    return "error" if (is_error or exit_code) else None
+    return "error"
 
 
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
@@ -209,7 +237,7 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
         out.turns = int(result.get("num_turns") or 0)
         out.denials = len(result.get("permission_denials") or [])
         out.session_id = result.get("session_id") or out.session_id
-    is_error = bool(result and result.get("is_error"))
+    is_error = not result or bool(result.get("is_error"))  # no result event: the run didn't finish
     if reader_error:
         out.error_kind = "error"
         out.text = f"The assistant lost the worker's output stream ({reader_error}); the worker was stopped."
@@ -219,8 +247,6 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
         out.error_kind = "stopped"
     else:
         out.error_kind = classify(out.text, out.stderr, is_error, out.exit_code if not result else 0)
-        if not result and out.error_kind is None:
-            out.error_kind = "error"
     out.ok = out.error_kind is None
     if not out.ok and not out.text:
         out.text = out.stderr.strip()[-1500:] or f"claude exited with code {out.exit_code} and no result"
