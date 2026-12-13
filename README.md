@@ -141,6 +141,7 @@ Nothing is tied to one model or one machine:
 | A smarter model | `OLLAMA_MODEL` (a bigger model) and `OLLAMA_NUM_CTX` (more memory and history per message) |
 | A model on another computer or server | `OLLAMA_HOST=http://that-machine:11434`. On that machine, set the environment variable `OLLAMA_HOST=0.0.0.0` so Ollama accepts network connections |
 | llama.cpp, LM Studio, vLLM or a cloud API instead of Ollama | `LLM_PROVIDER=openai`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` |
+| An OpenAI model (gpt-4o, o3, gpt-5, ...) | the above with `LLM_BASE_URL=https://api.openai.com/v1`; reasoning models are handled automatically ([docs/model-providers.md](docs/model-providers.md#configure-openai)) |
 | Faster side jobs | `LLM_FAST_MODEL` (a small model for rewrites and summaries) |
 | Memory search by meaning, not just keywords | `EMBED_MODEL=nomic-embed-text` (then `ollama pull nomic-embed-text`) |
 | Parallel requests on a server that can batch | `LLM_CONCURRENCY` |

@@ -118,8 +118,23 @@ class OllamaProvider(Provider):
                 f"context {config.LLM_CONTEXT} tokens")
 
 
+# OpenAI's reasoning models (o1, o3, o4-mini, gpt-5 and later) take max_completion_tokens rather than max_tokens,
+# count their hidden reasoning against it, and accept only their default temperature.
+_REASONING_MODEL = re.compile(r"^(?:[\w.-]+/)?(?:o\d|gpt-(?:[5-9]|1\d)(?!\d))", re.I)
+# "Unsupported parameter: 'max_tokens' ...", "Unsupported value: 'temperature' does not support 0.4 ...",
+# "Unrecognized request argument supplied: reasoning_effort"
+_REJECTED = re.compile(r"(?:unsupported (?:parameter|value)|unrecognized request argument|not supported|"
+                       r"unknown (?:parameter|field)|extra inputs are not permitted)", re.I)
+
+
+def is_reasoning_model(model: str) -> bool:
+    if config.LLM_REASONING_MODEL is not None:
+        return config.LLM_REASONING_MODEL
+    return bool(_REASONING_MODEL.match(model or ""))
+
+
 class OpenAIProvider(Provider):
-    """Any server speaking the OpenAI chat-completions API."""
+    """Any server speaking the OpenAI chat-completions API, including every model on api.openai.com."""
     name = "openai"
 
     def __init__(self, base_url: str | None = None):
@@ -127,6 +142,7 @@ class OpenAIProvider(Provider):
         self.base_url = (base_url or config.LLM_BASE_URL).rstrip("/")
         headers = {"Authorization": f"Bearer {config.LLM_API_KEY}"} if config.LLM_API_KEY else {}
         self.client = httpx.AsyncClient(base_url=self.base_url, headers=headers, timeout=config.LLM_TIMEOUT)
+        self.dropped: dict[str, set[str]] = {}  # model -> request fields its server refused, left out from then on
 
     @staticmethod
     def _convert(m: dict) -> dict:
@@ -139,16 +155,57 @@ class OpenAIProvider(Provider):
             out["tool_call_id"] = m.get("tool_call_id", "")
         return out
 
-    async def chat(self, messages, tools=None, *, model, temperature, max_tokens, think, schema=None):
-        payload = {"model": model, "messages": [self._convert(m) for m in messages], "temperature": temperature}
+    def _payload(self, messages, tools, *, model, temperature, max_tokens, think, schema) -> dict:
+        payload = {"model": model, "messages": [self._convert(m) for m in messages]}
+        if is_reasoning_model(model):
+            if max_tokens:  # the limit covers the hidden reasoning too: leave room for it
+                payload["max_completion_tokens"] = max_tokens + config.LLM_REASONING_TOKENS
+            effort = config.LLM_REASONING_EFFORT or ("low" if think is False else "")
+            if effort:
+                payload["reasoning_effort"] = effort
+        else:
+            payload["temperature"] = temperature
+            if max_tokens:
+                payload["max_tokens"] = max_tokens
         if tools:
             payload["tools"] = tools
-        if max_tokens:
-            payload["max_tokens"] = max_tokens
         if schema:
             payload["response_format"] = {"type": "json_schema",
                                           "json_schema": {"name": "decision", "schema": schema, "strict": True}}
-        r = await self.client.post("/chat/completions", json=payload)
+        for name in sorted(self.dropped.get(model, ()), key=lambda n: n != "max_tokens"):  # rename before removals
+            if name == "max_tokens" and "max_tokens" in payload:  # some servers only know the newer name
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
+            else:
+                payload.pop(name, None)
+        return payload
+
+    def _refused_field(self, response, payload: dict) -> str | None:
+        """The request field a 400 says the model doesn't take, if it names one we can do without."""
+        if response.status_code != 400:
+            return None
+        try:
+            err = response.json().get("error") or {}
+            text = f"{err.get('param') or ''} {err.get('message') or ''}" if isinstance(err, dict) else str(err)
+        except ValueError:
+            text = response.text
+        if not _REJECTED.search(text):
+            return None
+        for name in ("max_tokens", "temperature", "reasoning_effort", "max_completion_tokens"):
+            if name in payload and re.search(rf"\b{name}\b", text):
+                return name
+        return None
+
+    async def chat(self, messages, tools=None, *, model, temperature, max_tokens, think, schema=None):
+        while True:
+            payload = self._payload(messages, tools, model=model, temperature=temperature, max_tokens=max_tokens,
+                                    think=think, schema=schema)
+            r = await self.client.post("/chat/completions", json=payload)
+            refused = self._refused_field(r, payload)
+            if not refused or refused in self.dropped.get(model, set()):
+                break
+            how = "max_completion_tokens instead" if refused == "max_tokens" else "without it"
+            print(f"[llm] {model} doesn't take '{refused}'; sending {how} from now on")
+            self.dropped.setdefault(model, set()).add(refused)
         r.raise_for_status()
         data = r.json()
         choice = data["choices"][0]
