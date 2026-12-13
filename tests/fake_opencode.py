@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for the `opencode` CLI in tests: emits the JSON events `opencode run --format json` prints.
 
-FAKE_OPENCODE picks the scenario: ok (default) | auth | denied | expensive | big | review.
+FAKE_OPENCODE picks the scenario: ok (default) | auth | denied | expensive | big | review | review_inline |
+review_over_budget | review_over_budget_twice | review_written_over_budget.
 FAKE_OPENCODE_LOG, if set, gets one JSON line per invocation with argv, cwd and the stdin prompt.
 """
 import json
@@ -58,18 +59,22 @@ if scenario == "exit1":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": "README updated and PR opened."}})
     step_finish(0.02)
     sys.exit(1)
-if scenario == "review_over_budget":  # reads until it's stopped; resumed, it writes the review
-    if "--session" not in sys.argv:
-        step_finish(9.99)
-        time.sleep(30)
-        sys.exit(0)
-    scenario = "review_inline"
-if scenario == "review_inline":
+# review_over_budget: reads until it's stopped; resumed, it writes the review.
+# review_over_budget_twice: the same, but the step that writes the review crosses the extra allowance too.
+# review_written_over_budget: writes the review in the step that crosses the budget.
+if scenario in ("review_over_budget", "review_over_budget_twice") and "--session" not in sys.argv:
+    step_finish(9.99)
+    time.sleep(30)
+    sys.exit(0)
+if scenario in ("review_inline", "review_over_budget", "review_over_budget_twice", "review_written_over_budget"):
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": (
           "Verdict: changes requested\n\nThe fix is close, but two things need work.\n\n```json\n"
           '{"comments": [{"path": "src/nav.ts", "line": 3, "body": "Water tiles are never marked blocked."},\n'
           '              {"path": "./docs/nav.md", "line": 40, "body": "This page still says walls are ignored."}]}\n'
           "```")}})
+    if scenario in ("review_over_budget_twice", "review_written_over_budget"):
+        step_finish(9.99)  # the text came first; this step's cost then crosses the budget and the run is stopped
+        time.sleep(30)
     step_finish(0.03)
     sys.exit(0)
 if scenario == "review":

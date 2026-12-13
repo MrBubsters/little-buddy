@@ -176,8 +176,9 @@ by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX
 A reviewer is told its budget and asked to spend it on the diff and the code it needs. Every file it reads is sent
 again on each later step, so a big PR costs more than its size suggests: the default $1 covers a small PR, and a PR
 with dozens of changed files can need $2–3. If a review reaches its budget anyway, its session is resumed once, with
-a quarter of the budget more (at least $0.25), to write the review from what it has read; the review says what
-it didn't get to check, and the Discord summary says it was cut short.
+a quarter of the budget more (at least $0.25, and never more than is left of `AGENT_MONTHLY_BUDGET_USD`), to write
+the review from what it has read; the review says what it didn't get to check, and the Discord summary says it was
+cut short. A complete review written in the step that crosses a budget is kept.
 
 To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
 worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit

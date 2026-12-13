@@ -73,8 +73,7 @@ You are in a read-only, detached checkout of the PR's head commit ({head}); the 
 REVIEW: do NOT edit or create files, commit, push, or comment on the PR yourself. {owner}'s assistant posts your \
 review for you, and nothing you write to disk is kept.
 Look at the change with `git diff origin/{base}...HEAD` (or `gh pr diff {pr}`), read the surrounding code, and run \
-the tests or other read-only commands when that helps you judge it. It was made for this request (you have it \
-already: don't fetch the PR's title or description again):
+the tests or other read-only commands when that helps you judge it. It was made for this request, {request}:
 > {objective}
 You have about ${budget:.2f} for this review, and every file you read is paid for again on each later step: start \
 with the diff, read only the code you need to judge it, and leave enough to write the review.
@@ -955,24 +954,31 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     db.audit("ticket:review", {"ticket": task_id, "run": run["id"], "reviewer": who, "head": head})
     if standalone:
         author = f"its author ({((info or {}).get('author') or {}).get('login') or 'unknown'})"
-        title, body = (info or {}).get("title") or "", " ".join(((info or {}).get("body") or "").split())[:1500]
-        objective = f"{title}. {body}".strip(". ") if body else title or "(no description)"
+        title, body = (info or {}).get("title") or "", " ".join(((info or {}).get("body") or "").split())
+        objective = f"{title}. {body[:1500]}".strip(". ") if body else title or "(no description)"
+        request = ("the PR's title and the first 1,500 characters of its description (fetch the rest with "
+                   f"`gh pr view {t['pr_url']}` only if you need it to judge the change)" if len(body) > 1500 else
+                   "the PR's title and description (you have them: don't fetch them again)")
     else:
         author = f"another AI coding agent ({t['backend']}:{t['model']})"
         objective = " ".join(t["objective"].split())
+        request = ("the task the agent was given (the PR's description is the agent's own account of its work; "
+                   "read it only if you need it)")
     lines, cut_short = None, False
     try:
         await _git(repo, "worktree", "add", "--detach", checkout, head)
         lines = await _commentable_lines(checkout, base)
         system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
-                                      head=head[:12], base=base, objective=objective,
+                                      head=head[:12], base=base, objective=objective, request=request,
                                       budget=config.AGENT_REVIEW_BUDGET_USD)
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
             timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, log_dir=artifacts_dir(t, run), read_only=True)
+        o = _keep_written_review(o)
         if o.error_kind == "budget" and o.session_id:
-            o, cut_short = await _wrap_up_review(o, backend, model, checkout, system, run, artifacts_dir(t, run)), True
+            o = await _wrap_up_review(o, backend, model, checkout, system, run, artifacts_dir(t, run))
+            cut_short = o.ok
     except Exception as e:  # noqa: BLE001 - a broken review is reported, never raised into the bot
         o = claude_code.Outcome(text=f"{e.__class__.__name__}: {e}", error_kind="error")
     finally:
@@ -1006,28 +1012,50 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     return store.get_run(run["id"])
 
 
-async def _wrap_up_review(o: claude_code.Outcome, backend: str, model: str, checkout: str, system: str, run: dict,
-                          log_dir: str | None) -> claude_code.Outcome:
+def _is_complete_review(text: str) -> bool:
+    """Whether a reviewer's reply is a whole review: a verdict line and the findings block that ends it."""
+    summary, _ = split_review(text)
+    return verdict_of(text) is not None and summary != (text or "").strip()
+
+
+def _keep_written_review(outcome: claude_code.Outcome) -> claude_code.Outcome:
+    """A run is stopped at its budget after the step that crosses it, and OpenCode sends that step's text first:
+    a complete review written in that step is kept rather than thrown away."""
+    if outcome.error_kind == "budget" and _is_complete_review(outcome.text):
+        outcome.ok, outcome.error_kind = True, None
+    return outcome
+
+
+async def _wrap_up_review(initial_outcome: claude_code.Outcome, backend: str, model: str, checkout: str, system: str,
+                          run: dict, log_dir: str | None) -> claude_code.Outcome:
     """A review stopped at its budget has done the reading: resume its session once, with a little more money, to
-    have it write the review instead of losing what it found. Returns the combined outcome (costs and steps added up);
-    still a budget failure if the wrap-up didn't produce a review either."""
-    extra = round(max(0.25, config.AGENT_REVIEW_BUDGET_USD * 0.25), 2)
+    have it write the review instead of losing what it found. The extra allowance never goes past what is left of
+    the monthly budget. Returns the combined outcome (costs and steps added up); still a budget failure if the
+    wrap-up was skipped or didn't produce a review either."""
+    month_left = config.AGENT_MONTHLY_BUDGET_USD - store.month_spend() - initial_outcome.cost_usd  # not recorded yet
+    extra = min(round(max(0.25, config.AGENT_REVIEW_BUDGET_USD * 0.25), 2), int(month_left * 100 + 1e-6) / 100)
+    if extra <= 0:
+        print(f"[delegate] review run #{run['id']} hit its ${config.AGENT_REVIEW_BUDGET_USD:.2f} budget at "
+              f"${initial_outcome.cost_usd:.2f}, and the monthly budget is used up: not asking it to finish")
+        return initial_outcome
     print(f"[delegate] review run #{run['id']} hit its ${config.AGENT_REVIEW_BUDGET_USD:.2f} budget at "
-          f"${o.cost_usd:.2f}; asking it to write the review with up to ${extra:.2f} more")
+          f"${initial_outcome.cost_usd:.2f}; asking it to write the review with up to ${extra:.2f} more")
     try:
-        w = await BACKENDS[backend].run(REVIEW_WRAP_UP, checkout, model=model, budget_usd=extra, system_prompt=system,
-                                        resume=o.session_id, key=-run["id"], timeout_s=600, log_dir=log_dir,
-                                        read_only=True)
+        wrap_up_outcome = await BACKENDS[backend].run(
+            REVIEW_WRAP_UP, checkout, model=model, budget_usd=extra, system_prompt=system,
+            resume=initial_outcome.session_id, key=-run["id"], timeout_s=600, log_dir=log_dir, read_only=True)
     except Exception as e:  # noqa: BLE001 - the first outcome still stands
         print(f"[delegate] wrap-up of review run #{run['id']} failed: {e!r}")
-        return o
-    w.cost_usd += o.cost_usd
-    w.turns += o.turns
-    w.tools += o.tools
-    w.session_id = w.session_id or o.session_id
-    if not w.ok:
-        w.error_kind, w.text = "budget", o.text or w.text
-    return w
+        return initial_outcome
+    wrap_up_outcome = _keep_written_review(wrap_up_outcome)
+    wrap_up_outcome.cost_usd += initial_outcome.cost_usd
+    wrap_up_outcome.turns += initial_outcome.turns
+    wrap_up_outcome.tools += initial_outcome.tools
+    wrap_up_outcome.session_id = wrap_up_outcome.session_id or initial_outcome.session_id
+    if not wrap_up_outcome.ok:
+        wrap_up_outcome.error_kind = "budget"
+        wrap_up_outcome.text = initial_outcome.text or wrap_up_outcome.text
+    return wrap_up_outcome
 
 
 def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payload: dict) -> str:
