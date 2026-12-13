@@ -141,20 +141,26 @@ Another model can review every ticket PR before you merge it, for example GPT or
 Code wrote. List the reviewers in `.env`:
 
 ```
-AGENT_REVIEWERS=opencode:openai/gpt-6,opencode:google/gemini-3-pro
+AGENT_REVIEWERS=opencode:openai/gpt-6.3-astra,opencode:google/gemini-3-pro
 ```
 
 Each entry is a tier name from `AGENT_TIERS` or `backend:model`. With the `opencode` backend any provider OpenCode
 supports works (`openai/…`, `anthropic/…`, `google/…`, `openrouter/…`, a local Ollama model); put the provider's
-key in `.env` as for worker tiers. `claude:opus` works too, for PRs that an OpenCode tier wrote.
+key in `.env` as for worker tiers. `claude:opus` works too, for PRs that an OpenCode tier wrote. Use a model id
+exactly as `opencode models <provider>` lists it: an id it doesn't know fails when the review starts.
 
 When a run opens or updates a PR, each reviewer in turn:
 - gets a throwaway, detached checkout of the PR's head commit (never the worker's worktree) and runs read-only:
   Claude Code refuses editing and PR tools, and for OpenCode it rests on the instructions; the checkout is
   deleted afterwards;
 - reads the diff and surrounding code, may run the tests, and answers with `Verdict: approve` or
-  `Verdict: changes requested` and its findings;
-- has its review posted as a comment on the PR (`AGENT_REVIEW_COMMENT`, as your `gh` user) and in the ticket's thread.
+  `Verdict: changes requested`, a summary, and its findings about particular lines of code;
+- has its review posted on the PR as a GitHub review (`AGENT_REVIEW_COMMENT`, as your `gh` user), with each of those
+  findings as a comment on the line it is about, and summarised in the ticket's thread.
+
+GitHub only takes comments on lines the PR's diff shows, so a finding about any other line goes in the review's
+summary instead. If GitHub refuses the review, it is posted as one ordinary PR comment with every finding listed.
+Reviews are always plain comments, never an approval or a change request: GitHub doesn't let you approve your own PR.
 
 A model never reviews a PR it wrote, and a reviewer doesn't review the same commit twice. Reviews are recorded as
 runs of the ticket (`!ticket <n>`): their cost counts toward the ticket and the monthly budget, capped per review
@@ -163,6 +169,20 @@ by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX
 To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
 worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit
 is reviewed again. For any finding it disagrees with, it explains why instead of changing the code.
+
+### Reviewing any PR on request
+
+Ask for a review of any PR in one of your repositories, including ones no ticket opened:
+
+> review https://github.com/you/deck-helper/pull/43 with the gpt model
+> have opus review PR 12 in little-buddy
+
+The model you name reviews it the same way and posts its findings on the PR as comments on the code; with none
+named, the first of `AGENT_REVIEWERS` does, else the default tier. This works whether or not `AGENT_REVIEWERS` is
+set, and is posted even with `AGENT_REVIEW_COMMENT=false`, because you asked. A PR opened by a ticket is reviewed
+as part of that ticket. Any other PR gets a review ticket of its own, with a thread for the summary: say
+`review it again` there after the PR changes, or name another model to get a different reviewer. A review ticket
+never merges, closes or deletes the PR, and it has no worker to address the review: open a ticket for that.
 
 ## Questions vs. changes
 
@@ -223,7 +243,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `CLAUDE_PATH` | The CLI binary. Default: `~/.local/bin/claude` if present. |
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
-| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / also post the review on the PR (default on). |
+| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |

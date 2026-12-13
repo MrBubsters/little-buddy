@@ -68,7 +68,7 @@ supporting detail (files, links, numbers). Keep it under 3000 characters; be con
 
 
 REVIEW_PROMPT = """You were started unattended by {owner}'s personal assistant to give a second opinion on a pull request \
-that another AI coding agent ({author}) opened in "{repo}". The PR is {pr}.
+that {author} opened in "{repo}". The PR is {pr}.
 You are in a read-only, detached checkout of the PR's head commit ({head}); the base branch is {base}. This is a \
 REVIEW: do NOT edit or create files, commit, push, or comment on the PR yourself. {owner}'s assistant posts your \
 review for you, and nothing you write to disk is kept.
@@ -76,10 +76,19 @@ Look at the change with `git diff origin/{base}...HEAD` (or `gh pr diff {pr}`), 
 the tests or other read-only commands when that helps you judge it. It was made for this request:
 > {objective}
 Check that it does what was asked, look for bugs, unhandled edge cases, security problems and missing tests, and \
-check it against the repository's CONTRIBUTING.md if there is one. Report only real problems, most severe first, \
-each with file:line, what goes wrong and the fix you suggest. Leave out style nits the repository's rules don't ask for.
-Your final message IS the review, posted as-is: GitHub markdown, under 4000 characters. Its first line is exactly \
-`Verdict: approve` or `Verdict: changes requested`; then the findings, or one line saying you found none."""
+check it against the repository's CONTRIBUTING.md if there is one. Report only real problems, each with what goes \
+wrong and the fix you suggest. Leave out style nits the repository's rules don't ask for.
+Your final message IS the review. {owner}'s assistant posts it on the PR as a GitHub review, with each finding about \
+specific code as a comment on that line. It has two parts:
+1. The summary, GitHub markdown, under 3000 characters. Its first line is exactly `Verdict: approve` or \
+`Verdict: changes requested`; then your overall assessment, most severe problem first, and any finding that isn't \
+about particular lines. If you found nothing, say so in one line.
+2. Then a fenced ```json block with the findings about particular lines, most severe first:
+{{"comments": [{{"path": "src/app.py", "line": 42, "body": "What goes wrong, and the fix."}}]}}
+`path` is relative to the repository root. `line` is the line number in the PR's version of the file (the new side \
+of the diff) and should be a line the PR adds or changes, or within 3 lines of one: GitHub only accepts comments \
+there, and others are moved into the summary. Each body stands on its own, in GitHub markdown. Don't repeat these \
+findings in the summary. With no line findings, the block is {{"comments": []}}."""
 
 REVIEW_FOLLOWUP = """A second-opinion review of your pull request came back. Address each finding you agree with: \
 fix it, run the tests, commit and push to the same branch. For any finding you disagree with, say why in your \
@@ -173,13 +182,16 @@ async def ensure_thread(task: dict) -> dict:
         return task
     where = task["repository"][len(store.NEW):] if store.is_new_project(task) else task["repository"]
     name = f"ticket-{task['id']} · {where} · {store.slug(task['objective'], 'work', words=5, skip_stopwords=True)}"
-    if store.is_report(task):
+    if store.is_review(task):
+        hint = ("-# A review of a PR: its findings go on the PR as comments on the code, and a summary lands here. "
+                "Say `review it again` after the PR changes, or `status`.")
+    elif store.is_report(task):
         hint = ("-# A read-only question: the answer lands here, no code is changed. Reply in this thread with a "
                 "follow-up, or say `status` or `cancel`.")
     else:
         hint = ("-# Updates and the result land here. Reply in this thread to follow up, or say `status`, `merge`, "
                 "`close pr`, `discard` or `cancel`.")
-    kind = "Question" if store.is_report(task) else "Ticket"
+    kind = "Question" if store.is_report(task) else "Review" if store.is_review(task) else "Ticket"
     first = (f"🧵 **{kind} #{task['id']}** · {where} · {task['tier']} ({task['model']})\n> "
              f"{' '.join(task['objective'].split())[:600]}\n{hint}")
     thread_id = await app.thread(name[:95], first, "main")
@@ -455,6 +467,9 @@ async def _drop_report_checkout(task: dict) -> None:
 
 def next_actions(t: dict) -> list[dict]:
     """Buttons offered under a finished ticket. Each one still asks for confirmation before it acts."""
+    if store.is_review(t):  # the PR isn't the ticket's: its branch is someone else's to merge or throw away
+        return [{"label": "Archive thread", "tool": "archive_ticket_thread", "args": {"ticket": t["id"]},
+                 "style": "secondary"}] if t.get("thread_id") else []
     if t["status"] == "awaiting_review" and t["pr_url"]:
         return [{"label": "Merge PR", "tool": "merge_pr", "args": {"ticket": t["id"]}, "style": "success"},
                 {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"},
@@ -529,6 +544,9 @@ def continue_task(task_id: int, message: str) -> str:
         return f"Error: ticket #{task_id} is still {t['status']}; wait for it to finish (or `!cancel {task_id}`)."
     if t["status"] in ("closed", "merged"):
         return f"Error: ticket #{task_id} is {t['status']}; open a new ticket instead."
+    if store.is_review(t):
+        return (f"Error: ticket #{task_id} only reviews {t['pr_url']}; it has no worker to follow up with. Open a "
+                f"ticket for a change, or say \"review it again\" in its thread.")
     if len(message.strip()) < 5:
         return "Error: say what the agent should do next."
     switch = store.is_report(t) and wants_change(message) and not store.is_new_project(t)
@@ -655,6 +673,9 @@ async def discard(task_id: int) -> str:
         return f"Error: ticket #{task_id} is still {t['status']}; `!cancel {task_id}` first."
     if t["status"] == "merged":
         return f"Error: ticket #{task_id} is merged; there's nothing to discard."
+    if store.is_review(t):  # never close or delete a PR the ticket only reviewed
+        store.update_task(task_id, status="closed")
+        return f"Closed ticket #{task_id}; {t['pr_url']} was left as it is."
     if store.is_new_project(t):
         store.update_task(task_id, status="closed")
         return f"Closed ticket #{task_id}. Its folder {t['worktree']} was left alone; delete it yourself if you want it gone."
@@ -686,6 +707,10 @@ async def _gh_run(cwd: str, *args: str, timeout: float = 30) -> tuple[bool, str]
 
 # ---------- second-opinion reviews ----------
 _VERDICT = re.compile(r"verdict\W*\s*(approve|approved|changes requested|request changes)", re.I)
+_FENCED = re.compile(r"```[ \t]*(?:json)?[ \t]*\n(.*?)\n?[ \t]*```", re.S | re.I)
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_PR_PARTS = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+MAX_INLINE = 30  # GitHub takes more, but past this a review is a wall of comments
 
 
 def reviewers_for(task: dict) -> list[tuple[str, str]]:
@@ -693,22 +718,26 @@ def reviewers_for(task: dict) -> list[tuple[str, str]]:
     return [r for r in config.AGENT_REVIEWERS if r != (task["backend"], task["model"])]
 
 
-def start_reviews(task: dict) -> None:
+def start_reviews(task: dict, reviewers: list[tuple[str, str]] | None = None, asked: bool = False) -> bool:
     """Have every reviewer look at the ticket's PR in the background. A review asked for while an earlier one is
-    still going waits for it, so reviews of one PR never overlap."""
-    reviewers = reviewers_for(task)
+    still going waits for it, so reviews of one PR never overlap. asked = the owner asked for it: review the
+    commit again even if this reviewer saw it, and post it on the PR whatever AGENT_REVIEW_COMMENT says.
+    False when there was nothing to start."""
+    reviewers = reviewers if reviewers is not None else reviewers_for(task)
     if not reviewers or not task.get("pr_url") or store.is_new_project(task):
-        return
-    REVIEWS[task["id"]] = asyncio.create_task(_review_all(task["id"], reviewers, REVIEWS.get(task["id"])))
+        return False
+    REVIEWS[task["id"]] = asyncio.create_task(_review_all(task["id"], reviewers, REVIEWS.get(task["id"]), asked))
+    return True
 
 
-async def _review_all(task_id: int, reviewers: list[tuple[str, str]], previous: asyncio.Task | None) -> None:
+async def _review_all(task_id: int, reviewers: list[tuple[str, str]], previous: asyncio.Task | None,
+                      asked: bool = False) -> None:
     try:
         if previous and not previous.done():
             await asyncio.gather(previous, return_exceptions=True)
         for backend, model in reviewers:
             try:
-                await review(task_id, backend, model)
+                await review(task_id, backend, model, asked=asked)
             except Exception as e:  # noqa: BLE001 - one failed review must not stop the others or the bot
                 print(f"[delegate] review of ticket #{task_id} by {backend}:{model} failed: {e!r}")
     finally:
@@ -724,18 +753,128 @@ def verdict_of(text: str) -> str | None:
     return "approve" if m[1].lower().startswith("approve") else "changes"
 
 
-async def review(task_id: int, backend: str, model: str) -> dict | None:
+def split_review(text: str) -> tuple[str, list[dict]]:
+    """(summary, line comments) from a reviewer's reply: the comments are its last fenced JSON block,
+    {"comments": [{"path", "line", "body"}]}. A reply without a usable block is all summary."""
+    text = (text or "").strip()
+    for m in reversed(list(_FENCED.finditer(text))):
+        try:
+            data = json.loads(m[1])
+        except ValueError:
+            continue
+        items = data.get("comments") if isinstance(data, dict) else data if isinstance(data, list) else None
+        if not isinstance(items, list):
+            continue
+        comments = []
+        for c in items:
+            if not isinstance(c, dict):
+                continue
+            path = str(c.get("path") or c.get("file") or "").strip().removeprefix("./")
+            body = str(c.get("body") or c.get("comment") or "").strip()
+            try:
+                line = int(c.get("line"))
+            except (TypeError, ValueError):
+                continue
+            if path and body and line > 0:
+                comments.append({"path": path, "line": line, "body": body[:4000]})
+        return (text[:m.start()] + text[m.end():]).strip(), comments
+    return text, []
+
+
+def render_review(summary: str, comments: list[dict]) -> str:
+    """The review as one markdown text: the summary, then each line comment as `path:line`: text. This is what
+    is kept as the run's result, shown in Discord and handed to the worker by "address the review"."""
+    if not comments:
+        return summary
+    return summary + "\n\n**On the code:**\n" + "\n".join(f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments)
+
+
+def diff_lines(diff: str) -> dict[str, set[int]]:
+    """path -> the new-side line numbers a unified diff shows (added and context lines): the lines GitHub accepts
+    a review comment on."""
+    out: dict[str, set[int]] = {}
+    path, new, old_left, new_left = None, 0, 0, 0
+    for line in diff.splitlines():
+        if old_left > 0 or new_left > 0:
+            kind = line[:1]
+            if kind == "\\":
+                continue
+            if kind != "-" and path:
+                out.setdefault(path, set()).add(new)
+            if kind != "-":
+                new, new_left = new + 1, new_left - 1
+            if kind != "+":
+                old_left -= 1
+            continue
+        if line.startswith("+++ "):
+            name = line[4:].strip()
+            path = name[2:] if name.startswith("b/") else None  # /dev/null: the file was deleted
+        elif line.startswith("@@ "):
+            m = _HUNK.match(line)
+            if m:
+                old_left = int(m[1]) if m[1] is not None else 1
+                new, new_left = int(m[2]), int(m[3]) if m[3] is not None else 1
+    return out
+
+
+async def _commentable_lines(checkout: str, base: str) -> dict[str, set[int]] | None:
+    """The lines of the PR's diff against its base, or None when the diff can't be worked out."""
+    for ref in (f"origin/{base}", base):
+        if await _git_ok(checkout, "rev-parse", "--verify", "--quiet", ref):
+            try:
+                return diff_lines(await _git(checkout, "diff", "--no-color", "--no-ext-diff", "-U3", f"{ref}...HEAD"))
+            except RuntimeError:
+                return None
+    return None
+
+
+async def pr_info(url: str) -> dict | None:
+    """Title, description, author and base branch of a PR, for reviewing one no ticket opened."""
+    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "title,body,author,baseRefName,headRefOid")
+    try:
+        data = json.loads(out) if out else None
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _fetch_pr_head(repo: str, url: str, base: str) -> str:
+    """Fetch a PR's head commit (and its base branch) into the repository; its sha."""
+    m = _PR_PARTS.match(url or "")
+    if not m:
+        raise RuntimeError(f"not a GitHub PR link: {url}")
+    await _git(repo, "fetch", "--quiet", "origin", f"refs/pull/{m[2]}/head")
+    head = await _git(repo, "rev-parse", "FETCH_HEAD")
+    await _git_ok(repo, "fetch", "--quiet", "origin", base)  # so origin/<base> is current for the diff
+    return head
+
+
+async def review(task_id: int, backend: str, model: str, asked: bool = False) -> dict | None:
     """One reviewer's read-only pass over the ticket's PR, at the PR's current head commit, in a throwaway checkout.
-    The review is recorded as a run (its cost counts toward the monthly budget), posted on the PR and in the thread.
-    Returns the run, or None when there was nothing to review."""
+    The review is recorded as a run (its cost counts toward the monthly budget), posted on the PR, with comments on
+    the lines it is about, and in the thread. Returns the run, or None when there was nothing to review."""
     t = store.get_task(task_id)
-    if not t or t["status"] != "awaiting_review" or not t.get("pr_url") or not t.get("worktree") \
-            or not os.path.isdir(t["worktree"]) or t["repository"] not in config.AGENT_REPOS:
+    if not t or t["status"] != "awaiting_review" or not t.get("pr_url") or t["repository"] not in config.AGENT_REPOS:
+        return None
+    standalone = store.is_review(t)  # a PR no ticket opened: its head comes from GitHub, not a worktree
+    if not standalone and not (t.get("worktree") and os.path.isdir(t["worktree"])):
         return None
     who = f"{backend}:{model}"
-    head = (await _git(t["worktree"], "rev-parse", "HEAD")).strip()
+    repo = config.AGENT_REPOS[t["repository"]]
+    info = await pr_info(t["pr_url"]) if standalone else None
+    if standalone and not info:
+        await _notify(t, f"⚠️ Couldn't read {t['pr_url']} on GitHub (is `gh` logged in?), so it wasn't reviewed.",
+                      mention=False)
+        return None
+    base = (info or {}).get("baseRefName") or await _default_branch(repo)
+    try:
+        head = await _fetch_pr_head(repo, t["pr_url"], base) if standalone else \
+            (await _git(t["worktree"], "rev-parse", "HEAD")).strip()
+    except RuntimeError as e:
+        await _notify(t, f"⚠️ Couldn't fetch {t['pr_url']} to review it: {str(e)[:300]}", mention=False)
+        return None
     for r in store.task_runs(task_id):  # this reviewer already saw this exact commit
-        if store.reviewer_of(r) == who and r["status"] == "completed" \
+        if not asked and store.reviewer_of(r) == who and r["status"] == "completed" \
                 and json.loads(r.get("payload") or "{}").get("head") == head:
             return None
     spent = store.month_spend()
@@ -745,15 +884,21 @@ async def review(task_id: int, backend: str, model: str) -> dict | None:
         return None
     run = store.add_run(task_id, f"{store.REVIEW_MARK}{who}] {t['pr_url']}")
     store.update_run(run["id"], status="running", started_at=store.ts())  # never "queued": tick() must not pick it up
-    repo = config.AGENT_REPOS[t["repository"]]
-    base = await _default_branch(repo)
     checkout = os.path.join(config.AGENT_WORKTREES, f"review-{task_id}-{run['id']}")
     db.audit("ticket:review", {"ticket": task_id, "run": run["id"], "reviewer": who, "head": head})
+    if standalone:
+        author = f"its author ({((info or {}).get('author') or {}).get('login') or 'unknown'})"
+        title, body = (info or {}).get("title") or "", " ".join(((info or {}).get("body") or "").split())[:1500]
+        objective = f"{title}. {body}".strip(". ") if body else title or "(no description)"
+    else:
+        author = f"another AI coding agent ({t['backend']}:{t['model']})"
+        objective = " ".join(t["objective"].split())
+    lines = None
     try:
         await _git(repo, "worktree", "add", "--detach", checkout, head)
-        system = REVIEW_PROMPT.format(owner=config.owner(), author=f"{t['backend']}:{t['model']}", repo=t["repository"],
-                                      pr=t["pr_url"], head=head[:12], base=base,
-                                      objective=" ".join(t["objective"].split()))
+        lines = await _commentable_lines(checkout, base)
+        system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
+                                      head=head[:12], base=base, objective=objective)
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
@@ -762,18 +907,19 @@ async def review(task_id: int, backend: str, model: str) -> dict | None:
         o = claude_code.Outcome(text=f"{e.__class__.__name__}: {e}", error_kind="error")
     finally:
         await _git_ok(repo, "worktree", "remove", "--force", checkout)
-    verdict = verdict_of(o.text) if o.ok else None
-    payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False}
-    if o.ok and config.AGENT_REVIEW_COMMENT:
-        footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket #{task_id}, at {head[:12]}. "
-                  f"On Discord, say \"address the review\" in the ticket's thread to have the worker act on it.</sub>")
-        posted, note = await post_review_comment(t, f"### 🔍 Review by {who}\n\n{o.text.strip()}{footer}")
-        payload["posted"] = posted
-        if not posted:
+    summary, comments = split_review(o.text) if o.ok else (o.text, [])
+    text = render_review(summary, comments) if o.ok else o.text
+    verdict = verdict_of(summary) if o.ok else None
+    payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False, "inline": 0,
+               "comments": len(comments)}
+    if o.ok and (config.AGENT_REVIEW_COMMENT or asked):
+        posted, inline, note = await post_review(t, who, head, summary, comments, lines)
+        payload.update(posted=posted, inline=inline)
+        if note:
             payload["post_error"] = note[:300]
     store.update_run(run["id"], status="completed" if o.ok else "failed", finished_at=store.ts(),
                      session_id=o.session_id, cost_usd=o.cost_usd, turns=o.turns, tools=o.tools,
-                     exit_code=o.exit_code, result=o.text, error=o.error_kind,
+                     exit_code=o.exit_code, result=text, error=o.error_kind,
                      artifacts=artifacts_dir(t, run), payload=json.dumps(payload))
     t = store.get_task(task_id)
     store.update_task(task_id, cost_usd=(t["cost_usd"] or 0) + o.cost_usd)
@@ -781,43 +927,93 @@ async def review(task_id: int, backend: str, model: str) -> dict | None:
         details = await pr_details(t["pr_url"])
         if details:
             store.update_task(task_id, pr_snapshot=json.dumps(details))
-    print(f"[delegate] ticket #{task_id} review by {who}: {o.error_kind or verdict or 'no verdict'}, ${o.cost_usd:.2f}")
-    await _notify(t, _review_message(t, who, o, payload), mention=False,
+    print(f"[delegate] ticket #{task_id} review by {who}: {o.error_kind or verdict or 'no verdict'}, "
+          f"{payload['inline']}/{len(comments)} inline, ${o.cost_usd:.2f}")
+    fixable = o.ok and verdict != "approve" and not standalone  # a review-only ticket has no worker to act on it
+    await _notify(t, _review_message(t, who, o, text, payload), mention=False,
                   actions=([{"label": "Address review", "tool": "address_review", "args": {"ticket": task_id},
-                             "style": "primary"}] if o.ok and verdict != "approve" else []) + next_actions(t))
+                             "style": "primary"}] if fixable else []) + next_actions(t))
     return store.get_run(run["id"])
 
 
-def _review_message(t: dict, who: str, o: claude_code.Outcome, payload: dict) -> str:
+def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payload: dict) -> str:
     head = f"Ticket #{t['id']} ({t['repository']}): review by {who}"
     if not o.ok:
         hint = f"\n{o.error_hint}" if o.error_hint else ""
         return f"⚠️ {head} failed: {o.text[:300].strip()}{hint}"
     word = {"approve": "approves ✅", "changes": "requests changes ✏️"}.get(payload.get("verdict"), "is in")
-    body = o.text.strip()
+    body = text.strip()
     body = body if len(body) <= 1500 else body[:1500] + f"… (full review on the PR and in `!ticket {t['id']}`)"
     lines = [f"🔍 {head} {word}", body]
     if payload.get("posted"):
-        lines.append(f"-# Posted on {t['pr_url']}")
-    elif payload.get("post_error"):
-        lines.append(f"-# Couldn't post it on the PR: {payload['post_error'][:150]}")
-    lines.append(f"-# ${o.cost_usd:.2f} · say \"address the review\" here (or `!continue {t['id']} …`) to have "
-                 f"{t['model']} act on it")
+        on_code = f", with {payload['inline']} comment(s) on the code" if payload.get("inline") else ""
+        lines.append(f"-# Posted on {t['pr_url']}{on_code}")
+    if payload.get("post_error"):
+        lead = "Not all of it went on the code" if payload.get("posted") else "Couldn't post it on the PR"
+        lines.append(f"-# {lead}: {payload['post_error'][:150]}")
+    if store.is_review(t):
+        lines.append(f"-# ${o.cost_usd:.2f} · say \"review it again\" here after the PR changes")
+    else:
+        lines.append(f"-# ${o.cost_usd:.2f} · say \"address the review\" here (or `!continue {t['id']} …`) to have "
+                     f"{t['model']} act on it")
     return "\n".join(lines)
 
 
+def _gh_cwd(task: dict) -> str:
+    wt = task.get("worktree")
+    return wt if wt and os.path.isdir(wt) else config.AGENT_REPOS.get(task["repository"]) or os.path.expanduser("~")
+
+
+async def post_review(task: dict, who: str, head: str, summary: str, comments: list[dict],
+                      lines: dict[str, set[int]] | None) -> tuple[bool, int, str]:
+    """Post a review on the ticket's PR as the gh user: one GitHub review whose comments sit on the lines they are
+    about. Comments on lines outside the diff (GitHub refuses those) go in its summary. A COMMENT review, never
+    approve / request changes: a self-authored PR can't get those. If GitHub refuses the review, the whole thing
+    is posted as a plain PR comment instead. Returns (posted, comments placed on the code, problem)."""
+    on_code = [c for c in comments if lines is None or c["line"] in lines.get(c["path"], ())][:MAX_INLINE]
+    elsewhere = [c for c in comments if c not in on_code]
+    footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket #{task['id']}, at {head[:12]}."
+              + ("" if store.is_review(task) else " On Discord, say \"address the review\" in the ticket's thread to "
+                 "have the worker act on it.") + "</sub>")
+    title = f"### 🔍 Review by {who}\n\n"
+    m = _PR_PARTS.match(task.get("pr_url") or "")
+    note = ""
+    if on_code and m:
+        body = title + render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
+                                                                 "changed lines):") + footer
+        data = {"commit_id": head, "event": "COMMENT", "body": body[:60000],
+                "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
+                             for c in on_code]}
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+            json.dump(data, f)
+        try:
+            ok, out = await _gh_run(_gh_cwd(task), "api", "--method", "POST", f"repos/{m[1]}/pulls/{m[2]}/reviews",
+                                    "--input", f.name)
+        finally:
+            os.unlink(f.name)
+        if ok:
+            return True, len(on_code), ""
+        note = f"GitHub refused the comments on the code ({out[-200:] or 'no details'}); posted as one comment"
+    ok, out = await post_review_comment(task, title + render_review(summary, comments) + footer)
+    return ok, 0, note if ok else (out or note)
+
+
 async def post_review_comment(task: dict, body: str) -> tuple[bool, str]:
-    """Post a review as a comment on the ticket's PR (as the gh user; a self-authored PR can't get a formal review)."""
+    """Post a review as one comment on the ticket's PR (as the gh user)."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
         f.write(body[:60000])
     try:
-        return await _gh_run(task["worktree"], "pr", "comment", task["pr_url"], "--body-file", f.name)
+        return await _gh_run(_gh_cwd(task), "pr", "comment", task["pr_url"], "--body-file", f.name)
     finally:
         os.unlink(f.name)
 
 
 def address_review(task_id: int) -> str:
     """Send the latest reviews to the ticket's worker as a follow-up on its branch."""
+    t = store.get_task(task_id)
+    if t and store.is_review(t):
+        return (f"Error: ticket #{task_id} only reviews {t['pr_url']}, which no ticket opened, so there is no worker "
+                f"to act on it. Open a ticket for the change instead.")
     reviews = store.latest_reviews(task_id)
     if not reviews:
         return f"Error: ticket #{task_id} has no review since its last run."
@@ -1054,6 +1250,18 @@ async def _git_ok(cwd: str, *args: str) -> bool:
         return True
     except RuntimeError:
         return False
+
+
+_GITHUB_REMOTE = re.compile(r"github\.com[:/]+([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
+
+
+async def github_slug(repo: str) -> str | None:
+    """'owner/name' of a repository's GitHub origin, None when it has none."""
+    try:
+        m = _GITHUB_REMOTE.search(await _git(repo, "remote", "get-url", "origin"))
+    except RuntimeError:
+        return None
+    return m[1] if m else None
 
 
 async def _default_branch(repo: str) -> str:
