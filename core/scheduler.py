@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS jobs(
 );
 """)
 db.add_column("jobs", "area", "TEXT NOT NULL DEFAULT 'main'")  # the channel it was set up in
+db.add_column("jobs", "anchor_day", "INTEGER")  # day of month a monthly/yearly job was set for (see db.shift)
 
 
 def add(title: str, payload: str, at: datetime, action: str = "agent", recurrence: str = "none",
@@ -72,9 +73,10 @@ def _reschedule(j: dict) -> None:
     if j["recurrence"] == "none":
         db.conn.execute("UPDATE jobs SET enabled=0 WHERE id=?", (j["id"],))
     else:
+        anchor = db.resolve_anchor_day(nxt, j.get("anchor_day"))
         while nxt <= cur:  # skip runs missed while offline instead of firing them all at once
-            nxt = db.shift(nxt, j["recurrence"])
-        db.conn.execute("UPDATE jobs SET next_run=? WHERE id=?", (db.fmt(nxt), j["id"]))
+            nxt = db.shift(nxt, j["recurrence"], anchor)
+        db.conn.execute("UPDATE jobs SET next_run=?, anchor_day=? WHERE id=?", (db.fmt(nxt), anchor, j["id"]))
     db.conn.commit()
 
 
