@@ -102,7 +102,7 @@ its session resumed. You see one "interrupted, retrying" message and then the no
 Tickets are deliberately not called tasks: planner to-dos are "tasks"/"items" (#30), coding tickets are
 "tickets" (#3), and scheduled jobs are "jobs". The model is told to ask when a number is ambiguous.
 
-Each ticket gets its own worktree under `AGENT_WORKTREES` on branch `agent/task-<n>`, based on the
+Each ticket gets its own worktree under `AGENT_WORKTREES` on branch `agent/<ticket>-<gist-of-the-objective>`, based on the
 repository's default branch (fetched first). The agent is told to commit, push and open a PR, and is
 blocked from `gh pr merge`, force pushes and `git reset --hard`: for Claude Code via `--disallowedTools`,
 for OpenCode via the permission file above. The per-run cap is passed to Claude Code as
