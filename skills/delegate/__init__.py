@@ -694,6 +694,8 @@ def health() -> dict:
 
 async def on_start() -> None:
     runner.recover()
+    if _enabled():
+        print(f"[delegate] {runner.identity.describe()}")
     api.add_routes(ROUTES)
     api.PUBLIC.add("/webhooks/github")  # it checks GitHub's signature itself
 

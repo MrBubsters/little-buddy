@@ -247,6 +247,13 @@ AGENT_PR_SYNC_MINUTES = float(os.getenv("AGENT_PR_SYNC_MINUTES", "10"))
 AGENT_MERGE_METHOD = os.getenv("AGENT_MERGE_METHOD", "merge").strip().lower()
 if AGENT_MERGE_METHOD not in ("merge", "squash", "rebase"):
     AGENT_MERGE_METHOD = "merge"
+# Separate GitHub identities: a GitHub App per role, so commits and PRs come from "<coder app>[bot]" and reviews
+# from "<reviewer app>[bot]" instead of everything coming from the owner's gh login. ID is the app's App ID (or
+# Client ID), KEY the path of its private key (.pem). Empty = that role uses the owner's login.
+AGENT_CODER_APP_ID = os.getenv("AGENT_CODER_APP_ID", "").strip()
+AGENT_CODER_APP_KEY = os.path.expanduser(os.getenv("AGENT_CODER_APP_KEY", "").strip())
+AGENT_REVIEWER_APP_ID = os.getenv("AGENT_REVIEWER_APP_ID", "").strip()
+AGENT_REVIEWER_APP_KEY = os.path.expanduser(os.getenv("AGENT_REVIEWER_APP_KEY", "").strip())
 # Coding tickets get their own Discord thread (status updates, the result, follow-ups by replying there).
 AGENT_THREADS = _bool("AGENT_THREADS", "true")
 # Ticket threads are archived (hidden from the channel list, never deleted or locked: any reply reopens them)
