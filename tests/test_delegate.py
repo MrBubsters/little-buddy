@@ -1023,6 +1023,39 @@ class SpecTest(DelegateTest):
         self.assertIn("with 1 comment(s) on the code", self.posts[-1]["text"])
         self.assertIn("Water tiles", self.posts[-1]["text"])
 
+    def test_review_stopped_at_its_budget_still_writes_the_review(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "review_over_budget"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        t = self.delegate()
+        run(drain())
+        first, wrap_up = oc_calls()
+        self.assertNotIn("--session", first["argv"])
+        self.assertIn("about $1.00 for this review", first["prompt"])
+        self.assertIn("don't fetch the PR's title or description", first["prompt"])
+        self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--session") + 1], "ses_review_over_budget")
+        self.assertIn("budget for this review is used up", wrap_up["prompt"])
+        self.assertEqual(os.path.realpath(wrap_up["cwd"]), os.path.realpath(first["cwd"]))  # the same checkout
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((review["status"], payload["inline"], payload["cut_short"]), ("completed", 1, True))
+        self.assertAlmostEqual(review["cost_usd"], 9.99 + 0.01 + 0.01 + 0.03)  # both sessions are paid for
+        self.assertEqual(len(self.reviews), 1)
+        self.assertIn("reached its $1.00 review budget", self.posts[-1]["text"])
+
+    def test_review_that_cannot_finish_says_which_budget_stopped_it(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "expensive"  # never writes a review, resumed or not
+        t = self.delegate()
+        run(drain())
+        review = store.task_runs(t["id"])[-1]
+        self.assertEqual((review["status"], review["error"]), ("failed", "budget"))
+        self.assertEqual(len(oc_calls()), 2)  # one wrap-up attempt, not a loop
+        self.assertEqual((self.reviews, self.comments), ([], []))
+        text = self.posts[-1]["text"]
+        self.assertIn("AGENT_REVIEW_BUDGET_USD", text)
+        self.assertNotIn("$5.00", text)  # that's the worker's budget, not the review's
+
     def test_review_is_one_comment_when_github_refuses_the_line_comments(self):
         self._reviewers_on()
         self.review_api_fails = True

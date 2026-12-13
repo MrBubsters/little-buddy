@@ -173,6 +173,12 @@ A model never reviews a PR it wrote, and a reviewer doesn't review the same comm
 runs of the ticket (`!ticket <n>`): their cost counts toward the ticket and the monthly budget, capped per review
 by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX_CONCURRENT` slot.
 
+A reviewer is told its budget and asked to spend it on the diff and the code it needs. Every file it reads is sent
+again on each later step, so a big PR costs more than its size suggests: the default $1 covers a small PR, and a PR
+with dozens of changed files can need $2–3. If a review reaches its budget anyway, its session is resumed once, with
+a quarter of the budget more (at least $0.25), to write the review from what it has read; the review says what
+it didn't get to check, and the Discord summary says it was cut short.
+
 To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
 worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit
 is reviewed again. For any finding it disagrees with, it explains why instead of changing the code.
@@ -250,7 +256,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `CLAUDE_PATH` | The CLI binary. Default: `~/.local/bin/claude` if present. |
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
-| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
+| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review, plus up to a quarter more to finish writing it (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run and review; runs still going count with their full budget, and so do runs that ended without reporting a cost after doing some work or being cut off, e.g. timed out or stopped). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |

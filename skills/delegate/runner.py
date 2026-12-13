@@ -73,8 +73,11 @@ You are in a read-only, detached checkout of the PR's head commit ({head}); the 
 REVIEW: do NOT edit or create files, commit, push, or comment on the PR yourself. {owner}'s assistant posts your \
 review for you, and nothing you write to disk is kept.
 Look at the change with `git diff origin/{base}...HEAD` (or `gh pr diff {pr}`), read the surrounding code, and run \
-the tests or other read-only commands when that helps you judge it. It was made for this request:
+the tests or other read-only commands when that helps you judge it. It was made for this request (you have it \
+already: don't fetch the PR's title or description again):
 > {objective}
+You have about ${budget:.2f} for this review, and every file you read is paid for again on each later step: start \
+with the diff, read only the code you need to judge it, and leave enough to write the review.
 Check that it does what was asked, look for bugs, unhandled edge cases, security problems and missing tests, and \
 check it against the repository's CONTRIBUTING.md if there is one. Report only real problems, each with what goes \
 wrong and the fix you suggest. Leave out style nits the repository's rules don't ask for.
@@ -89,6 +92,11 @@ about particular lines. If you found nothing, say so in one line.
 of the diff) and should be a line the PR adds or changes, or within 3 lines of one: GitHub only accepts comments \
 there, and others are moved into the summary. Each body stands on its own, in GitHub markdown. Don't repeat these \
 findings in the summary. With no line findings, the block is {{"comments": []}}."""
+
+REVIEW_WRAP_UP = """Your budget for this review is used up. Stop investigating and don't use any more tools: write \
+the review now from what you have already read, in the format your instructions give (the verdict line, the \
+summary, then the ```json block of line comments). Say in the summary which parts of the change you didn't get to \
+check."""
 
 REVIEW_FOLLOWUP = """A second-opinion review of your pull request came back. Address each finding you agree with: \
 fix it, run the tests, commit and push to the same branch. For any finding you disagree with, say why in your \
@@ -952,16 +960,19 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     else:
         author = f"another AI coding agent ({t['backend']}:{t['model']})"
         objective = " ".join(t["objective"].split())
-    lines = None
+    lines, cut_short = None, False
     try:
         await _git(repo, "worktree", "add", "--detach", checkout, head)
         lines = await _commentable_lines(checkout, base)
         system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
-                                      head=head[:12], base=base, objective=objective)
+                                      head=head[:12], base=base, objective=objective,
+                                      budget=config.AGENT_REVIEW_BUDGET_USD)
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
             timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, log_dir=artifacts_dir(t, run), read_only=True)
+        if o.error_kind == "budget" and o.session_id:
+            o, cut_short = await _wrap_up_review(o, backend, model, checkout, system, run, artifacts_dir(t, run)), True
     except Exception as e:  # noqa: BLE001 - a broken review is reported, never raised into the bot
         o = claude_code.Outcome(text=f"{e.__class__.__name__}: {e}", error_kind="error")
     finally:
@@ -970,7 +981,7 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     text = render_review(summary, comments) if o.ok else o.text
     verdict = verdict_of(summary) if o.ok else None
     payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False, "inline": 0,
-               "comments": len(comments)}
+               "comments": len(comments), "cut_short": cut_short}
     if o.ok and (config.AGENT_REVIEW_COMMENT or asked):
         posted, inline, note = await post_review(t, who, head, summary, comments, lines)
         payload.update(posted=posted, inline=inline)
@@ -995,11 +1006,37 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     return store.get_run(run["id"])
 
 
+async def _wrap_up_review(o: claude_code.Outcome, backend: str, model: str, checkout: str, system: str, run: dict,
+                          log_dir: str | None) -> claude_code.Outcome:
+    """A review stopped at its budget has done the reading: resume its session once, with a little more money, to
+    have it write the review instead of losing what it found. Returns the combined outcome (costs and steps added up);
+    still a budget failure if the wrap-up didn't produce a review either."""
+    extra = round(max(0.25, config.AGENT_REVIEW_BUDGET_USD * 0.25), 2)
+    print(f"[delegate] review run #{run['id']} hit its ${config.AGENT_REVIEW_BUDGET_USD:.2f} budget at "
+          f"${o.cost_usd:.2f}; asking it to write the review with up to ${extra:.2f} more")
+    try:
+        w = await BACKENDS[backend].run(REVIEW_WRAP_UP, checkout, model=model, budget_usd=extra, system_prompt=system,
+                                        resume=o.session_id, key=-run["id"], timeout_s=600, log_dir=log_dir,
+                                        read_only=True)
+    except Exception as e:  # noqa: BLE001 - the first outcome still stands
+        print(f"[delegate] wrap-up of review run #{run['id']} failed: {e!r}")
+        return o
+    w.cost_usd += o.cost_usd
+    w.turns += o.turns
+    w.tools += o.tools
+    w.session_id = w.session_id or o.session_id
+    if not w.ok:
+        w.error_kind, w.text = "budget", o.text or w.text
+    return w
+
+
 def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payload: dict) -> str:
     head = f"Ticket #{t['id']} ({t['repository']}): review by {who}"
     if not o.ok:
-        hint = f"\n{o.error_hint}" if o.error_hint else ""
-        return f"⚠️ {head} failed: {o.text[:300].strip()}{hint}"
+        hint = (f"It used up its review budget (${o.cost_usd:.2f}; `AGENT_REVIEW_BUDGET_USD` is "
+                f"${config.AGENT_REVIEW_BUDGET_USD:.2f}) without writing a review. Raise it for big PRs."
+                if o.error_kind == "budget" else o.error_hint)
+        return f"⚠️ {head} failed: {o.text[:300].strip()}" + (f"\n{hint}" if hint else "")
     word = {"approve": "approves ✅", "changes": "requests changes ✏️"}.get(payload.get("verdict"), "is in")
     body = text.strip()
     body = body if len(body) <= 1500 else body[:1500] + f"… (full review on the PR and in `!ticket {t['id']}`)"
@@ -1010,6 +1047,9 @@ def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payloa
     if payload.get("post_error"):
         lead = "Not all of it went on the code" if payload.get("posted") else "Couldn't post it on the PR"
         lines.append(f"-# {lead}: {payload['post_error'][:150]}")
+    if payload.get("cut_short"):
+        lines.append(f"-# It reached its ${config.AGENT_REVIEW_BUDGET_USD:.2f} review budget, so it wrote this from "
+                     f"what it had read by then (`AGENT_REVIEW_BUDGET_USD`).")
     if store.is_review(t):
         lines.append(f"-# ${o.cost_usd:.2f} · say \"review it again\" here after the PR changes")
     else:

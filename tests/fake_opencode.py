@@ -58,6 +58,12 @@ if scenario == "exit1":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": "README updated and PR opened."}})
     step_finish(0.02)
     sys.exit(1)
+if scenario == "review_over_budget":  # reads until it's stopped; resumed, it writes the review
+    if "--session" not in sys.argv:
+        step_finish(9.99)
+        time.sleep(30)
+        sys.exit(0)
+    scenario = "review_inline"
 if scenario == "review_inline":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": (
           "Verdict: changes requested\n\nThe fix is close, but two things need work.\n\n```json\n"
