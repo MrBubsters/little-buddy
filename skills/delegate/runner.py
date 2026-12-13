@@ -1160,7 +1160,7 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
     is posted as a plain PR comment instead. Returns (posted, comments placed on the code, problem)."""
     on_code = [c for c in comments if lines is None or c["line"] in lines.get(c["path"], ())][:MAX_INLINE]
     elsewhere = [c for c in comments if c not in on_code]
-    footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket #{task['id']}, at {head[:12]}."
+    footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket {task['id']}, at {head[:12]}."
               + ("" if store.is_review(task) else " On Discord, say \"address the review\" in the ticket's thread to "
                  "have the worker act on it.") + "</sub>")
     m = _PR_PARTS.match(task.get("pr_url") or "")
@@ -1364,7 +1364,7 @@ async def _gh(cwd: str, *args: str, timeout: float = 30) -> str | None:
 def merged_pr_body(task: dict, body: str | None) -> str | None:
     """The body with the ticket header in front, or None when it's already there."""
     body = body or ""
-    if f"little-buddy ticket #{task['id']}" in body:
+    if re.search(rf"little-buddy ticket #?{task['id']}\b", body):  # headers written before the "#" was dropped too
         return None
     return store.pr_header(task) + ("\n\n---\n\n" + body.strip() if body.strip() else "")
 
