@@ -234,6 +234,41 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 - **Isolation.** Each ticket works in its own git worktree with a wall-clock timeout, a per-run and a monthly
   budget and the worker's permission mode. There is no container: the worker runs as the bot's user.
 
+## Separate GitHub identities
+
+By default every commit, PR, comment and review is made with your own `gh` login, so on GitHub it all looks
+like you wrote it. Give each agent role its own GitHub App and GitHub shows three actors: the coding worker
+(`<coder app>[bot]`), the reviewer (`<reviewer app>[bot]`) and you. Merging, closing and discarding stay
+yours: those use your login, as they are your decisions.
+
+Either role can be set up on its own; a role without an app keeps using your login.
+
+1. On GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App**, once per role. Give it a
+   name (this is what shows on GitHub, e.g. `yourname-coder`), any homepage URL, and switch **Webhook** off.
+   Repository permissions:
+   - coder: **Contents** read and write, **Pull requests** read and write, **Issues** read and write
+     (workers file issues for unrelated bugs), **Metadata** read;
+   - reviewer: **Pull requests** read and write, **Contents** read, **Metadata** read.
+2. On the app's page, note the **App ID**, then **Generate a private key** and save the `.pem` on the machine
+   that runs the bot, readable only by the bot's user (`chmod 600`).
+3. **Install App** on your account and pick the repositories from `AGENT_REPOS`.
+4. Set `AGENT_CODER_APP_ID` / `AGENT_CODER_APP_KEY` and `AGENT_REVIEWER_APP_ID` / `AGENT_REVIEWER_APP_KEY` in
+   `.env` and restart. The start-up log says which roles use their own app.
+
+How it works: before a run, the bot asks GitHub for a token of the app's installation on that one repository
+and hands it to the worker as `GH_TOKEN`, together with the bot's name as git author and a git setting that
+makes pushes to github.com use that token. Nothing is stored: the token is requested when needed.
+
+Things to know:
+
+- The token lasts one hour (GitHub's limit). A run is given a fresh one at its start, so keep
+  `AGENT_TIMEOUT_MINUTES` at 55 or less, or a run's last push or `gh` call can be refused.
+- If an app isn't installed on a repository (for example a PR you ask to have reviewed in someone else's
+  repository), that run uses your login, and the console says so once.
+- The private key is a file on the same machine and under the same user as the workers, so this separates who
+  did what on GitHub; it does not sandbox a worker from the key.
+- Reviews are still posted as comments, not as "Approve" or "Request changes".
+
 ## Settings
 
 | Setting | Meaning |
@@ -242,6 +277,8 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `AGENT_THREAD_IDLE_HOURS` | Hours without activity before a finished ticket's thread is archived (0 = only merged/closed). |
 | `AGENT_ARTIFACTS` | Where run output, diffs and test logs are kept (default `data/artifacts`; empty = off). |
 | `AGENT_MERGE_METHOD` | `merge`, `squash` or `rebase` for a confirmed merge. |
+| `AGENT_CODER_APP_ID` / `AGENT_CODER_APP_KEY` | GitHub App the coding worker acts as ([below](#separate-github-identities)): App ID and path of its private key. Empty = your gh login. |
+| `AGENT_REVIEWER_APP_ID` / `AGENT_REVIEWER_APP_KEY` | The same for second-opinion reviewers. |
 | `AGENT_VERIFY_TIMEOUT` | Seconds the assistant's own re-run of the test command may take. |
 | `GITHUB_WEBHOOK_SECRET` | Enables `POST /webhooks/github`. |
 | `HARNESS_MODEL` / `HARNESS_LLM_URL` | A local coding model as worker tier `local` (through OpenCode). |

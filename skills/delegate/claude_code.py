@@ -64,7 +64,7 @@ class Outcome:
 
 # The assistant's own credentials (config.py, .env.example). Never passed to a child, wherever they were set.
 SECRETS = ("DISCORD_TOKEN", "API_TOKEN", "BUDDY_TOKEN", "GITHUB_WEBHOOK_SECRET", "LLM_API_KEY", "GCAL_CREDENTIALS",
-           "GCAL_TOKEN")
+           "GCAL_TOKEN", "AGENT_CODER_APP_KEY", "AGENT_REVIEWER_APP_KEY")
 # Of the settings in .env, only the credentials workers use are passed on: provider keys for OpenCode and Claude
 # Code (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) and GitHub tokens for gh and git. Every other .env setting is the
 # assistant's own, so one added later stays out of the child without being listed here.
@@ -83,9 +83,10 @@ def _find_withheld_names() -> set[str]:
     return {name for name in names if not _WORKER_KEY.fullmatch(name)} | set(SECRETS)
 
 
-def environment() -> dict:
+def environment(identity: dict | None = None) -> dict:
     """The service's environment without the assistant's own settings and secrets, plus the tool paths a login
-    shell would have (claude, node via nvm). Workers, reviews and the commands run in a worktree all use it."""
+    shell would have (claude, node via nvm). Workers, reviews and the commands run in a worktree all use it.
+    `identity` (from skills.delegate.identity) makes the child act on GitHub as an agent's own app."""
     env = dict(os.environ)
     for name in _find_withheld_names():
         env.pop(name, None)
@@ -93,6 +94,7 @@ def environment() -> dict:
     home = os.path.expanduser("~")
     extra = [os.path.join(home, ".local", "bin"), *sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin")), reverse=True)]
     env["PATH"] = os.pathsep.join([*extra, os.environ.get("PATH", "")])
+    env.update(identity or {})
     return env
 
 
@@ -165,13 +167,14 @@ def classify(text: str, stderr: str, is_error: bool, exit_code: int | None) -> s
 async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_prompt: str,
               resume: str | None = None, key: int = 0, timeout_s: float | None = None,
               on_progress: Callable[[int, str], Awaitable[None] | None] | None = None,
-              log_dir: str | None = None, read_only: bool = False, add_dirs: list[str] | None = None) -> Outcome:
+              log_dir: str | None = None, read_only: bool = False, add_dirs: list[str] | None = None,
+              identity: dict | None = None) -> Outcome:
     out = Outcome()
     logs = open_logs(log_dir)
     proc = await asyncio.create_subprocess_exec(
         *command(model=model, budget_usd=budget_usd, system_prompt=system_prompt, resume=resume,
                  read_only=read_only, add_dirs=add_dirs),
-        cwd=cwd, env=environment(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        cwd=cwd, env=environment(identity), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=STREAM_LIMIT)
     PROCESSES[key] = proc
     proc.stdin.write(prompt.encode())

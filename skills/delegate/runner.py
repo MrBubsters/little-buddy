@@ -12,7 +12,7 @@ from datetime import datetime
 import config
 from core import db
 from core.app import app
-from skills.delegate import claude_code, opencode, store
+from skills.delegate import claude_code, identity, opencode, store
 
 BACKENDS = {"claude": claude_code, "opencode": opencode}
 
@@ -287,11 +287,31 @@ async def _work(task: dict, run: dict) -> claude_code.Outcome:
     prompt = run["prompt"]
     if run["prompt"] == task["objective"]:  # the first run gets the brief's extras; follow-ups are the user's words
         prompt += await _brief_extras(task)
+    # A ticket that changes a repository commits, pushes and opens its PR as the coder's own GitHub app.
+    as_coder = {} if read_only or store.is_new_project(task) else await _identity("coder", task, _RUN_LIFE_S)
     return await backend.run(
         prompt, task["worktree"], model=task["model"], budget_usd=config.AGENT_MAX_BUDGET_USD,
         system_prompt=system, resume=task["session_id"], key=task["id"],
         timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, on_progress=progress, log_dir=artifacts_dir(task, run),
-        read_only=read_only, add_dirs=add_dirs)
+        read_only=read_only, add_dirs=add_dirs, **_as(as_coder))
+
+
+_RUN_LIFE_S = config.AGENT_TIMEOUT_MINUTES * 60 + 300  # a token handed to a worker must outlive its run
+
+
+async def _identity(role: str, task: dict, min_life_s: float = 300) -> dict:
+    """The environment that makes a child process act on GitHub as the role's own app ("coder", "reviewer") in
+    the ticket's repository; {} when that role uses the owner's login (see skills/delegate/identity.py)."""
+    if not identity.is_configured(role):
+        return {}
+    repository = identity.parse_repository(task.get("pr_url")) or \
+        await identity.repository_of(config.AGENT_REPOS.get(task["repository"]))
+    return await identity.environment_for(role, repository, min_life_s)
+
+
+def _as(who: dict) -> dict:
+    """The `identity` argument for a child process, left out altogether when it runs as the owner."""
+    return {"identity": who} if who else {}
 
 
 def artifacts_dir(task: dict, run: dict) -> str | None:
@@ -752,10 +772,11 @@ async def discard(task_id: int) -> str:
     return f"Discarded ticket #{task_id} ({t['repository']}): {', '.join(notes) or 'nothing was left to remove'}."
 
 
-async def _gh_run(cwd: str, *args: str, timeout: float = 30) -> tuple[bool, str]:
-    """Run gh and return (succeeded, combined output), for actions whose failure reason matters."""
+async def _gh_run(cwd: str, *args: str, timeout: float = 30, identity: dict | None = None) -> tuple[bool, str]:
+    """Run gh and return (succeeded, combined output), for actions whose failure reason matters. It acts as the
+    owner's gh login unless `identity` names an agent's own app."""
     try:
-        proc = await asyncio.create_subprocess_exec("gh", *args, cwd=cwd, env=claude_code.environment(),
+        proc = await asyncio.create_subprocess_exec("gh", *args, cwd=cwd, env=claude_code.environment(identity),
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except (OSError, asyncio.TimeoutError) as e:
@@ -961,7 +982,8 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
-            timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, log_dir=artifacts_dir(t, run), read_only=True)
+            timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, log_dir=artifacts_dir(t, run), read_only=True,
+            **_as(await _identity("reviewer", t, _RUN_LIFE_S)))
     except Exception as e:  # noqa: BLE001 - a broken review is reported, never raised into the bot
         o = claude_code.Outcome(text=f"{e.__class__.__name__}: {e}", error_kind="error")
     finally:
@@ -1047,7 +1069,7 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
             json.dump(data, f)
         try:
             ok, out = await _gh_run(_gh_cwd(task), "api", "--method", "POST", f"repos/{m[1]}/pulls/{m[2]}/reviews",
-                                    "--input", f.name)
+                                    "--input", f.name, **_as(await _identity("reviewer", task)))
         finally:
             os.unlink(f.name)
         if ok:
@@ -1058,11 +1080,12 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
 
 
 async def post_review_comment(task: dict, body: str) -> tuple[bool, str]:
-    """Post a review as one comment on the ticket's PR (as the gh user)."""
+    """Post a review as one comment on the ticket's PR (as the reviewer's GitHub app, or else the gh user)."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
         f.write(body[:60000])
     try:
-        return await _gh_run(_gh_cwd(task), "pr", "comment", task["pr_url"], "--body-file", f.name)
+        return await _gh_run(_gh_cwd(task), "pr", "comment", task["pr_url"], "--body-file", f.name,
+                             **_as(await _identity("reviewer", task)))
     finally:
         os.unlink(f.name)
 
@@ -1222,10 +1245,11 @@ def recover() -> None:
                                       f"Use `!continue {t['id']} <message>` to resume it.")
 
 
-async def _gh(cwd: str, *args: str, timeout: float = 30) -> str | None:
-    """Run gh in the worktree; None on failure (gh missing, offline, no PR)."""
+async def _gh(cwd: str, *args: str, timeout: float = 30, identity: dict | None = None) -> str | None:
+    """Run gh in the worktree; None on failure (gh missing, offline, no PR). It acts as the owner's gh login
+    unless `identity` names an agent's own app."""
     try:
-        proc = await asyncio.create_subprocess_exec("gh", *args, cwd=cwd, env=claude_code.environment(),
+        proc = await asyncio.create_subprocess_exec("gh", *args, cwd=cwd, env=claude_code.environment(identity),
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except (OSError, asyncio.TimeoutError):
@@ -1262,8 +1286,8 @@ async def _ensure_pr_body(task: dict, pr: str) -> None:
     if title != data.get("title"):
         edits += ["--title", title]
         db.audit("ticket:pr-title", {"ticket": task["id"], "pr": pr}, f"{data.get('title')} -> {title}")
-    if edits:
-        await _gh(task["worktree"], "pr", "edit", pr, *edits)
+    if edits:  # as the PR's author when the coder has its own app, so the edit isn't shown as the owner's
+        await _gh(task["worktree"], "pr", "edit", pr, *edits, **_as(await _identity("coder", task)))
 
 
 async def _pr_for_branch(task: dict) -> str | None:
