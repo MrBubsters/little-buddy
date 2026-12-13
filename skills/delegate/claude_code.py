@@ -247,6 +247,8 @@ async def run(prompt: str, cwd: str, *, model: str, budget_usd: float, system_pr
         out.error_kind = "stopped"
     else:
         out.error_kind = classify(out.text, out.stderr, is_error, out.exit_code if not result else 0)
+        if result and result.get("subtype") == "error_max_budget_usd":  # --max-budget-usd stopped it, text or not
+            out.error_kind = "budget"
     out.ok = out.error_kind is None
     if not out.ok and not out.text:
         out.text = out.stderr.strip()[-1500:] or f"claude exited with code {out.exit_code} and no result"

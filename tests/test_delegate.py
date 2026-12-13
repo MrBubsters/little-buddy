@@ -1023,6 +1023,124 @@ class SpecTest(DelegateTest):
         self.assertIn("with 1 comment(s) on the code", self.posts[-1]["text"])
         self.assertIn("Water tiles", self.posts[-1]["text"])
 
+    def test_review_stopped_at_its_budget_still_writes_the_review(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "review_over_budget"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        t = self.delegate()
+        run(drain())
+        first, wrap_up = oc_calls()
+        self.assertNotIn("--session", first["argv"])
+        self.assertIn("about $1.00 for this review", first["prompt"])
+        self.assertIn("the task the agent was given", first["prompt"])
+        self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--session") + 1], "ses_review_over_budget")
+        self.assertIn("budget for this review is used up", wrap_up["prompt"])
+        self.assertEqual(os.path.realpath(wrap_up["cwd"]), os.path.realpath(first["cwd"]))  # the same checkout
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((review["status"], payload["inline"], payload["cut_short"]), ("completed", 1, True))
+        self.assertAlmostEqual(review["cost_usd"], 9.99 + 0.01 + 0.01 + 0.03)  # both sessions are paid for
+        self.assertEqual(len(self.reviews), 1)
+        self.assertIn("reached its $1.00 review budget", self.posts[-1]["text"])
+
+    def test_review_that_cannot_finish_says_which_budget_stopped_it(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "expensive"  # never writes a review, resumed or not
+        t = self.delegate()
+        run(drain())
+        review = store.task_runs(t["id"])[-1]
+        self.assertEqual((review["status"], review["error"]), ("failed", "budget"))
+        self.assertEqual(len(oc_calls()), 2)  # one wrap-up attempt, not a loop
+        self.assertEqual((self.reviews, self.comments), ([], []))
+        text = self.posts[-1]["text"]
+        self.assertIn("AGENT_REVIEW_BUDGET_USD", text)
+        self.assertNotIn("$5.00", text)  # that's the worker's budget, not the review's
+
+    def test_wrap_up_that_writes_the_review_in_its_over_budget_step_keeps_it(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "review_over_budget_twice"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        t = self.delegate()
+        run(drain())
+        self.assertEqual(len(oc_calls()), 2)
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((review["status"], payload["inline"], payload["cut_short"]), ("completed", 1, True))
+        self.assertAlmostEqual(review["cost_usd"], 9.99 + 0.01 + 0.01 + 9.99)
+        self.assertEqual(len(self.reviews), 1)
+
+    def test_review_written_in_the_step_that_crosses_the_budget_is_kept_without_a_wrap_up(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "review_written_over_budget"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        t = self.delegate()
+        run(drain())
+        self.assertEqual(len(oc_calls()), 1)  # it had finished: no wrap-up
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((review["status"], payload["inline"], payload["cut_short"]), ("completed", 1, False))
+        self.assertEqual(len(self.reviews), 1)
+
+    def test_only_a_complete_review_counts_as_written(self):
+        done = 'Verdict: approve\nFine.\n```json\n{"comments": []}\n```'
+        self.assertTrue(runner._is_complete_review(done))
+        self.assertFalse(runner._is_complete_review("Verdict: approve\nFine, but I still need to"))  # no findings block
+        self.assertFalse(runner._is_complete_review('Fine.\n```json\n{"comments": []}\n```'))  # no verdict
+        self.assertFalse(runner._is_complete_review(""))
+
+    def _claude_reviews_an_opencode_pr(self, monthly_budget=None, other_running=False):
+        """A ticket done by OpenCode ($0.03), reviewed by Claude: stopped at $1.02, then $0.20 to write the review.
+        With monthly_budget, that is the monthly budget once the worker has run and before the review starts.
+        With other_running, another ticket's run is going meanwhile (it holds its full budget)."""
+        self._reviewers_on(("claude", "opus"))
+        os.environ["FAKE_OPENCODE"] = "ok"  # the worker
+        os.environ["FAKE_CLAUDE"] = "review_over_budget"  # the reviewer
+        self._lines_in_diff({"src/nav.ts": {3}})
+        if monthly_budget is not None:
+            config.AGENT_REVIEWERS = []
+        t = self.delegate(worker="cheap")
+        run(drain())
+        if monthly_budget is not None:
+            self.addCleanup(setattr, config, "AGENT_MONTHLY_BUDGET_USD", config.AGENT_MONTHLY_BUDGET_USD)
+            config.AGENT_MONTHLY_BUDGET_USD = monthly_budget
+            if other_running:
+                other = store.add_run(t["id"], "work going on elsewhere")
+                store.update_run(other["id"], status="running", started_at=store.ts())
+            run(runner.review(t["id"], "claude", "opus"))
+        return t, calls()
+
+    def test_claude_review_stopped_by_its_max_budget_is_resumed(self):
+        t, (first, *wrap_up) = self._claude_reviews_an_opencode_pr()
+        self.assertNotIn("--resume", first["argv"])
+        self.assertEqual(len(wrap_up), 1)
+        argv = wrap_up[0]["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], "sess-review_over_budget")
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "0.25")
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((review["status"], payload["inline"], payload["cut_short"]), ("completed", 1, True))
+        self.assertAlmostEqual(review["cost_usd"], 1.02 + 0.2)
+
+    def test_review_wrap_up_gets_no_more_than_is_left_of_the_monthly_budget(self):
+        # The worker, the review's first session, and $0.10 more.
+        t, (first, wrap_up) = self._claude_reviews_an_opencode_pr(monthly_budget=0.03 + 1.02 + 0.10)
+        self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--max-budget-usd") + 1], "0.10")
+        self.assertEqual(store.task_runs(t["id"])[-1]["status"], "completed")
+
+    def test_review_wrap_up_leaves_other_running_agents_their_budget(self):
+        # The worker, another run's full budget held back, the review's first session, and $0.10 more.
+        t, (first, wrap_up) = self._claude_reviews_an_opencode_pr(
+            monthly_budget=0.03 + config.AGENT_MAX_BUDGET_USD + 1.02 + 0.10, other_running=True)
+        self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--max-budget-usd") + 1], "0.10")
+
+    def test_review_is_not_wrapped_up_when_the_monthly_budget_is_used_up(self):
+        # Enough to start the review, nothing left after its first session.
+        t, claude_calls = self._claude_reviews_an_opencode_pr(monthly_budget=0.03 + 1.02)
+        self.assertEqual(len(claude_calls), 1)
+        review = store.task_runs(t["id"])[-1]
+        self.assertEqual((review["status"], review["error"]), ("failed", "budget"))
+        self.assertAlmostEqual(review["cost_usd"], 1.02)  # the first session is still counted
+
     def test_review_is_one_comment_when_github_refuses_the_line_comments(self):
         self._reviewers_on()
         self.review_api_fails = True
@@ -1045,8 +1163,10 @@ class SpecTest(DelegateTest):
         self._lines_in_diff({"src/nav.ts": {3}})
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=_repo, capture_output=True, text=True).stdout.strip()
 
+        pr_body = ["Marks water blocked."]
+
         async def fake_info(url):
-            return {"title": "Teach the bot about water", "body": "Marks water blocked.", "author": {"login": "kim"},
+            return {"title": "Teach the bot about water", "body": pr_body[0], "author": {"login": "kim"},
                     "baseRefName": "main", "headRefOid": head}
 
         async def fake_fetch(repo, url, base):
@@ -1072,6 +1192,7 @@ class SpecTest(DelegateTest):
         (call,) = oc_calls()
         self.assertIn("its author (kim)", call["prompt"])
         self.assertIn("Teach the bot about water", call["prompt"])
+        self.assertIn("title and description (you have them: don't fetch them again)", call["prompt"])
         ((endpoint, data),) = self.reviews
         self.assertEqual((endpoint, data["commit_id"]), ("repos/MrBubsters/demo/pulls/9/reviews", head))
         self.assertIn("Review #", self.threads[-1][1])
@@ -1083,9 +1204,13 @@ class SpecTest(DelegateTest):
             said = await delegate.thread_message(t["thread_id"], "review it again", ToolContext())
             await runner.wait_all()
             return said
+        pr_body[0] = "Marks water blocked. " * 100 + "Also: lava is blocked too."  # a description too long to pass on
         out = run(again())
         self.assertIn(f"ticket #{t['id']}", out)
         self.assertEqual((len(store.list_tasks()), len(self.reviews)), (1, 2))
+        prompt = oc_calls()[-1]["prompt"]
+        self.assertIn("the first 1,500 characters of its description (fetch the rest", prompt)
+        self.assertNotIn("lava", prompt)
         # There is no worker to follow up with, and its PR is someone else's to close.
         self.assertIn("only reviews", runner.address_review(t["id"]))
         self.assertIn("only reviews", runner.continue_task(t["id"], "now fix the water tiles"))
