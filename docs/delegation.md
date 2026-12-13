@@ -26,7 +26,10 @@ and permissions are fixed in `.env`.
 3. **Clone the repositories** the agent may work on, e.g. `git clone … ~/minecraft-ai`. If their tests need
    Node, install it for that user (nvm works without root; the bot adds `~/.nvm/versions/node/*/bin` to PATH).
 4. **OpenCode (optional, for non-Claude tiers)**: `npm install -g opencode-ai`, put the provider key in
-   `.env` (e.g. `OPENAI_API_KEY=...`; OpenCode reads the environment the bot passes it), and create
+   `.env` (e.g. `OPENAI_API_KEY=...`; OpenCode reads the environment the bot passes it). Of the settings in
+   `.env`, workers and their commands only get keys named `*_API_KEY` (not `LLM_API_KEY`),
+   `CLAUDE_CODE_OAUTH_TOKEN` and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`); the bot's own settings and secrets
+   are left out. Then create
    `~/.config/opencode/opencode.json` with the permissions an unattended run needs. The bot does not
    auto-approve anything; this file is the policy:
    ```json
