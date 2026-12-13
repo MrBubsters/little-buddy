@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 
 _tmp = tempfile.mkdtemp()
@@ -101,6 +102,56 @@ class OpenAIProviderTest(unittest.TestCase):
         with self.assertRaises(httpx.HTTPStatusError):
             self.chat("gpt-4o")
         self.assertEqual(len(self.requests), 1)
+
+
+class FakeOllamaClient:
+    """Just enough of ollama.AsyncClient for status(): what is installed, and a record of preloads."""
+    def __init__(self, installed: list[str]):
+        self.installed, self.preloaded = installed, []
+
+    async def list(self):
+        return types.SimpleNamespace(models=[types.SimpleNamespace(model=m) for m in self.installed])
+
+    async def generate(self, model, **kw):
+        self.preloaded.append(model)
+
+    async def ps(self):
+        return types.SimpleNamespace(models=[])
+
+
+class OllamaStatusTest(unittest.TestCase):
+    def setUp(self):
+        self.saved = (config.LLM_MODEL, config.LLM_FAST_MODEL, config.EMBED_MODEL, config.SUMMARIZER_LLM_URL, llm._side)
+        config.LLM_MODEL, config.LLM_FAST_MODEL, config.EMBED_MODEL = "router", "fast", ""
+
+    def tearDown(self):
+        config.LLM_MODEL, config.LLM_FAST_MODEL, config.EMBED_MODEL, config.SUMMARIZER_LLM_URL, llm._side = self.saved
+
+    @staticmethod
+    def ollama(url: str, installed: list[str]) -> llm.OllamaProvider:
+        p = llm.OllamaProvider(url)
+        p.client = FakeOllamaClient(installed)
+        return p
+
+    def test_fast_model_is_checked_on_the_summarizer_server(self):
+        config.SUMMARIZER_LLM_URL = "http://side:11434"
+        main, llm._side = self.ollama("http://main:11434", ["router"]), self.ollama("http://side:11434", ["fast"])
+        out = asyncio.run(main.status())
+        self.assertNotIn("✗", out)
+        self.assertNotIn("summarizer", out)
+        self.assertEqual(main.client.preloaded, ["router"])
+
+    def test_fast_model_missing_on_the_summarizer_server_is_reported_after_preloading_the_router(self):
+        config.SUMMARIZER_LLM_URL = "http://side:11434"
+        main, llm._side = self.ollama("http://main:11434", ["router"]), self.ollama("http://side:11434", [])
+        out = asyncio.run(main.status())
+        self.assertIn("summarizer model 'fast' not downloaded on http://side:11434", out)
+        self.assertEqual(main.client.preloaded, ["router"])
+
+    def test_fast_model_is_still_required_on_the_main_server_without_a_summarizer_server(self):
+        config.SUMMARIZER_LLM_URL = ""
+        main = self.ollama("http://main:11434", ["router"])
+        self.assertIn("not downloaded: fast", asyncio.run(main.status()))
 
 
 if __name__ == "__main__":

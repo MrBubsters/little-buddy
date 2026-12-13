@@ -99,8 +99,9 @@ class OllamaProvider(Provider):
             models = {m.model for m in (await self.client.list()).models}
         except Exception as e:
             return f"✗ Ollama not reachable at {self.base_url} ({e.__class__.__name__}). Is it running?"
-        missing = [m for m in {model, config.LLM_FAST_MODEL, config.EMBED_MODEL} - {""}
-                   if m not in models and f"{m}:latest" not in models]
+        # With SUMMARIZER_LLM_URL set, the fast model lives on that server and is checked there below.
+        needed = {model, config.EMBED_MODEL} | ({config.LLM_FAST_MODEL} if not config.SUMMARIZER_LLM_URL else set())
+        missing = self._missing(needed, models)
         if missing:
             return f"✗ Model(s) not downloaded: {', '.join(missing)}. Run: ollama pull <name>"
         # An empty prompt makes Ollama load the model without generating anything.
@@ -109,13 +110,30 @@ class OllamaProvider(Provider):
         loaded = {m.model: m for m in (await self.client.ps()).models}
         m = loaded.get(model) or loaded.get(f"{model}:latest")
         if not m:
-            return f"✓ Model '{model}' ready"
+            return f"✓ Model '{model}' ready" + await self._side_note()
         vram = (m.size_vram or 0) / 1e9
         on_gpu = bool(m.size_vram and m.size_vram >= m.size)
         where = "100% GPU" if on_gpu else (f"{vram:.1f} GB on GPU, rest on CPU (slow! lower OLLAMA_NUM_CTX / "
                                            f"MAX_CONTEXT_TOKENS until it fits)")
         return (f"{'✓' if on_gpu else '⚠'} Model '{model}' loaded: {m.size / 1e9:.1f} GB, {where}, "
-                f"context {config.LLM_CONTEXT} tokens")
+                f"context {config.LLM_CONTEXT} tokens" + await self._side_note())
+
+    @staticmethod
+    def _missing(wanted: set[str], models: set[str]) -> list[str]:
+        return sorted(m for m in wanted - {""} if m not in models and f"{m}:latest" not in models)
+
+    async def _side_note(self) -> str:
+        """Check the summarizer model on the server that serves it (when that is a separate Ollama)."""
+        side = side_provider()
+        if side is self or not isinstance(side, OllamaProvider):
+            return ""
+        try:
+            models = {m.model for m in (await side.client.list()).models}
+        except Exception as e:  # noqa: BLE001
+            return f"; ⚠ summarizer server {side.base_url} not reachable ({e.__class__.__name__})"
+        if self._missing({config.LLM_FAST_MODEL}, models):
+            return f"; ⚠ summarizer model '{config.LLM_FAST_MODEL}' not downloaded on {side.base_url}"
+        return ""
 
 
 # OpenAI's reasoning models (o1, o3, o4-mini, gpt-5 and later) take max_completion_tokens rather than max_tokens,
