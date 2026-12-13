@@ -621,6 +621,15 @@ class GuestAccessTest(unittest.TestCase):
         finally:
             REGISTRY.tools.pop("wipe_test", None)
 
+    def test_guest_help_lists_only_guest_commands(self):
+        guest = run(router.handle("!help", ToolContext(conversation="g", speaker="Jo", is_owner=False)))
+        self.assertIn("`!help`", guest)
+        self.assertIn("`!reset`", guest)
+        self.assertNotIn("`!confirm`", guest)
+        owner = run(router.handle("!help", ToolContext(conversation="o")))
+        for name in skills.COMMANDS:
+            self.assertIn(f"`{name}`", owner)
+
     def test_guests_can_use_only_the_tools_meant_for_them(self):
         guest = ToolContext(conversation="g", speaker="Jo", is_owner=False)
         self.assertEqual({t.name for t in REGISTRY.available(guest)} - self.GUEST_TOOLS, set())
@@ -667,6 +676,10 @@ class TicketCommandTest(unittest.TestCase):
 
     def tearDown(self):
         config.AGENT_REPOS = self.repos
+
+    def test_ticket_command_usage_names_the_command_typed(self):
+        for name in ("!merge", "!closepr", "!discard"):
+            self.assertEqual(run(router.handle(name, ToolContext(conversation="tk"))), f"Usage: `{name} <ticket number>`")
 
     def test_ticket_commands_count_as_naming_the_ticket(self):
         tickets = skills.SKILLS["delegate"].store
