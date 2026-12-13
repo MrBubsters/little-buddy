@@ -79,7 +79,9 @@ Further guides:
 The model must support **tool calling**. Pick one based on your GPU memory (VRAM), set `OLLAMA_MODEL`
 in `.env`, and download it with `ollama pull`. The context size (`OLLAMA_NUM_CTX`) matters as much as
 the model: tool definitions, memories and chat history are all budgeted to fit it, so a bigger context
-means more memory and longer conversations. `!status` shows how it is being used.
+means more memory and longer conversations. `!status` shows how it is being used. When it is too small
+for everything, the assistant still gets the previous exchange of the chat: the skills' how-to guides are
+shortened to make room (`!status` says so), so a tight context costs some accuracy with tools.
 
 | Your hardware | `OLLAMA_MODEL` | `OLLAMA_NUM_CTX` | Notes |
 |---|---|---|---|
