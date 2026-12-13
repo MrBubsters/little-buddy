@@ -45,10 +45,13 @@ def call(method: str, path: str, body: dict | None = None, timeout: float = 600)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
+        raw = e.read()  # a body can only be read once
         try:
-            msg = json.loads(e.read()).get("error") or json.loads(e.read()).get("message")
+            payload = json.loads(raw)
+            msg = payload.get("error") or payload.get("message")
         except Exception:  # noqa: BLE001
-            msg = e.reason
+            msg = None
+        msg = msg or e.reason
         sys.exit(f"error {e.code}: {msg}")
     except urllib.error.URLError as e:
         sys.exit(f"can't reach {url}: {e.reason}")
