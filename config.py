@@ -77,6 +77,15 @@ OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 _think = os.getenv("LLM_THINK", os.getenv("OLLAMA_THINK", "")).strip().lower()
 # None = don't send the flag (use for models without a thinking mode).
 LLM_THINK = None if _think == "" else _think in ("1", "true", "yes")
+# OpenAI reasoning models (o1, o3, o4-mini, gpt-5 and later) on LLM_PROVIDER=openai. They are recognised by name;
+# LLM_REASONING_MODEL=true/false overrides that (e.g. for a reasoning model behind another name).
+_reasoning = os.getenv("LLM_REASONING_MODEL", "").strip().lower()
+LLM_REASONING_MODEL = None if _reasoning in ("", "auto") else _reasoning in ("1", "true", "yes", "on")
+# How hard such a model thinks: minimal | low | medium | high (what the model supports). Empty = "low" when
+# LLM_THINK=false, else the model's default.
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "").strip().lower()
+# Extra completion tokens allowed for the hidden reasoning, on top of LLM_REPLY_TOKENS.
+LLM_REASONING_TOKENS = int(os.getenv("LLM_REASONING_TOKENS", "4096"))
 # Optional embedding model (e.g. "nomic-embed-text") for meaning-based memory search.
 # Empty = keyword search only.
 EMBED_MODEL = os.getenv("EMBED_MODEL", "")

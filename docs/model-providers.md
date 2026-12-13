@@ -26,9 +26,32 @@ Current boundaries to keep in mind:
 - Direct vendor-specific APIs are not implemented. The OpenAI backend posts to `/chat/completions`, `/embeddings` and `/models` at `LLM_BASE_URL`.
 - Tool-call request/response conversion follows the OpenAI Chat Completions function format. An API that only offers a different protocol (for example, an endpoint requiring a Responses-style request/continuation flow) needs an adapter.
 - Incoming chat content is text-only today. The provider accepts string message content; Discord attachments/images and multimodal message conversion are not wired into the agent.
-- Streaming, audio, image generation, native search/grounding, provider-specific safety settings and reasoning controls are not exposed by the shared interface. The `think` option is used by Ollama; the OpenAI-compatible backend does not send it.
+- Streaming, audio, image generation, native search/grounding and provider-specific safety settings are not exposed by the shared interface. The `think` option is used by Ollama; on the OpenAI-compatible backend it only sets `reasoning_effort` for reasoning models (see "OpenAI" below).
 - `LLM_FAST_MODEL` is configured and displayed, but current call sites do not use it for side jobs. Adding a provider does not make a separate fast model active.
 - Cloud providers receive the prompt, conversation history, memories and tool results sent by the agent. The local-only privacy description applies only when configured for a local endpoint.
+
+## Configure OpenAI
+
+Every OpenAI chat model works through the OpenAI-compatible backend:
+
+```dotenv
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-5-mini
+```
+
+OpenAI's reasoning models (o1, o3, o4-mini, gpt-5 and later) take different request fields from older chat models, and the backend sends what each model expects:
+
+| | Classic models (gpt-4o, gpt-4.1, ...) | Reasoning models (o-series, gpt-5+) |
+|---|---|---|
+| Output limit | `max_tokens` = `LLM_REPLY_TOKENS` | `max_completion_tokens` = `LLM_REPLY_TOKENS` + `LLM_REASONING_TOKENS` (the hidden reasoning counts against it) |
+| Temperature | `LLM_TEMPERATURE` | not sent (only the default is accepted) |
+| Effort | not sent | `LLM_REASONING_EFFORT`; when empty, `low` if `OLLAMA_THINK=false`, else the model's default |
+
+Models are recognised by name. For a reasoning model behind another name (an Azure deployment, a proxy alias), set `LLM_REASONING_MODEL=true`; set it to `false` to force the classic fields.
+
+If a server answers 400 because it does not take one of these fields (`temperature`, `max_tokens`, `reasoning_effort`, `max_completion_tokens`), the request is sent again without it, or with `max_completion_tokens` in place of `max_tokens`. The backend then leaves that field out for the model until the bot restarts, and the log says so once. This also covers new models whose names are not recognised yet.
 
 ## Configure Grok or Gemini now
 
