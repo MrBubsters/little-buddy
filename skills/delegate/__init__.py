@@ -10,6 +10,7 @@ reachable over the HTTP API (core/api.py) for buddyctl.py on another machine.
 import asyncio
 import hashlib
 import hmac
+import os
 import re
 from typing import Annotated, Literal
 
@@ -37,6 +38,7 @@ project_name (a new local project). Never guess.
 means its tier ({_TIER_LIST}).
 - "ticket 3" is a ticket; "task 30" is a planner item. Never change one because of the other.
 - Follow-ups and answers to an agent's question: continue_ticket, not a new ticket.
+- Reviewing a PR: review_pr, not open_ticket.
 - issue / verify: only the issue number or test command {{owner}} named ("run pytest" -> 'pytest').
 - merge_pr, close_pr, discard_ticket always ask {{owner}} first: say it's waiting for their OK, never that it's done.
 - archive_ticket_thread hides a ticket's Discord thread (reversible); only when {{owner}} asks.
@@ -102,9 +104,11 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
                       ctx: ToolContext = None) -> str:
     """Hand work to a background coding agent: code changes (a PR, or a new local project), or a read-only
     report that answers a question about the code in Discord."""
+    said = str(ctx.extra.get("user_text") or "") if ctx and ctx.mode == "text" else ""
+    if wants_review(said or objective):  # a review belongs on the PR, not in a report ticket's answer
+        return await review_pr(objective if PR_LINK.search(objective) else said or objective, repository, worker, ctx)
     if len(objective.strip()) < 20:
         return "Error: the objective is too short to act on. Describe the problem or goal fully."
-    said = str(ctx.extra.get("user_text") or "") if ctx and ctx.mode == "text" else ""
     if not repository and said:
         repository = repo_named(said)  # they named the project, the model just didn't pass it on
     target, err = resolve_target(repository, project_name, objective)
@@ -148,6 +152,99 @@ async def open_ticket(objective: Annotated[str, "Complete brief: goal or problem
                 f"answer in Discord without changing any code or opening a PR. `!cancel {t['id']}` stops it.{thread}")
     return (f"Queued ticket #{t['id']} for {where} ({worker}: {model}).{extra} It starts within 30 seconds; "
             f"`!cancel {t['id']}` stops it. The result will be sent when it's done.{thread}")
+
+
+PR_LINK = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+_PR_NUMBER = re.compile(r"\b(?:pr|pull request)\s*#?\s*(\d+)\b", re.I)
+_REVIEW_ASK = re.compile(r"\b(?:review|reviewer|re-?review)\b", re.I)
+_NOT_A_REVIEW = re.compile(r"\b(?:address|act on|apply|respond to|resolve|reply to)\b", re.I)
+# "create a review agent", "spin up a gpt reviewer": setting up the review, not a change to make
+_REVIEW_SETUP = re.compile(r"\b(?:create|start|spin up|spawn|make|set up|setup|launch|run|add|use)\s+"
+                           r"(?:(?:a|an|the|another)\s+)?(?:[\w.-]+\s+){0,3}?(?:re-?)?review(?:er|ing)?s?\b", re.I)
+_REVIEW_ALIASES = {"url": "pr", "pr_url": "pr", "link": "pr", "pull_request": "pr", "number": "pr", "id": "pr",
+                   "repo": "repository", "project": "repository", "model": "worker", "tier": "worker",
+                   "agent": "worker", "reviewer": "worker"}
+
+
+def wants_review(text: str) -> bool:
+    """True when a message asks for a pull request to be reviewed (not for a review to be acted on, nor a change)."""
+    text = text or ""
+    return bool(_REVIEW_ASK.search(text) and (PR_LINK.search(text) or _PR_NUMBER.search(text))
+                and not _NOT_A_REVIEW.search(text)
+                and not runner.wants_change(_REVIEW_ASK.sub("", _REVIEW_SETUP.sub("", text))))
+
+
+async def _repository_for(owner: str, name: str) -> str | None:
+    """The configured repository a GitHub owner/name is: by name, else by its origin remote."""
+    for key in config.AGENT_REPOS:
+        if key.lower() == name.lower():
+            return key
+    for key, path in config.AGENT_REPOS.items():
+        if (await runner.github_slug(path) or "").lower() == f"{owner}/{name}".lower():
+            return key
+    return None
+
+
+def _reviewer(worker: str | None, said: str) -> tuple[str, str, str]:
+    """(tier label, backend, model) for a review: the tier the owner named, else the first configured reviewer,
+    else the usual worker choice."""
+    named = worker_named(said)
+    if named:
+        return named, *config.AGENT_TIERS[named]
+    if config.AGENT_REVIEWERS:
+        backend, model = config.AGENT_REVIEWERS[0]
+        tier = next((n for n, v in config.AGENT_TIERS.items() if v == (backend, model)), "reviewer")
+        return tier, backend, model
+    tier = pick_worker(worker, said)
+    return tier, *config.AGENT_TIERS[tier]
+
+
+@tool(writes=True, owner_only=True, enabled=_enabled, aliases=_REVIEW_ALIASES)
+async def review_pr(pr: Annotated[str, "PR link, or number plus repository."],
+                    repository: Repository = None, worker: Worker = None, ctx: ToolContext = None) -> str:
+    """Review a pull request; the findings go on the PR as comments on the code."""
+    said = str(ctx.extra.get("user_text") or "") if ctx and ctx.mode == "text" else ""
+    link = PR_LINK.search(str(pr or "")) or PR_LINK.search(said)
+    if link:
+        repository = await _repository_for(link[1], link[2])
+        if not repository:
+            return (f"Error: {link[0]} isn't in one of the configured repositories "
+                    f"({', '.join(config.AGENT_REPOS)}), so it can't be checked out to review.")
+        url = link[0]
+    else:
+        number = re.search(r"\d+", str(pr or "")) or _PR_NUMBER.search(said)
+        repository = repository if repository in config.AGENT_REPOS else repo_named(said)
+        if not number or not repository:
+            return "Error: give the pull request's link, or its number and the repository."
+        slug = await runner.github_slug(config.AGENT_REPOS[repository])
+        if not slug:
+            return f"Error: {repository} has no GitHub remote, so it has no pull requests to review."
+        url = f"https://github.com/{slug}/pull/{number[1] if number.re is _PR_NUMBER else number[0]}"
+    tier, backend, model = _reviewer(worker, said)
+    t = store.task_for_pr(url)
+    if t and t["status"] in store.TASK_ACTIVE:
+        return f"Error: ticket #{t['id']} is still working on {url}; ask again when its run finishes."
+    if not (t and (store.is_review(t) or (t.get("mode") == "change" and t["status"] == "awaiting_review"))):
+        key = str(ctx.extra.get("message_id") or "") if ctx else ""
+        t = store.create_task(f"Review {url}", repository, tier, backend, model, origin=ctx.frontend if ctx else "discord",
+                              origin_key=key or None, mode="review", queued=False)
+    elif store.is_review(t):
+        if worker_named(said):  # another model this time
+            store.update_task(t["id"], tier=tier, backend=backend, model=model)
+        else:  # "review it again": the same reviewer
+            tier, backend, model = t["tier"], t["backend"], t["model"]
+    running = runner.REVIEWS.get(t["id"])
+    if running and not running.done():
+        return f"A review of {url} is already running (ticket #{t['id']}); its findings will be posted on the PR."
+    if store.is_review(t):
+        store.update_task(t["id"], status="awaiting_review", pr_url=url)
+    t = await runner.ensure_thread(store.get_task(t["id"]))
+    db.audit("ticket:review-asked", {"ticket": t["id"], "pr": url, "reviewer": f"{backend}:{model}"},
+             conversation=ctx.conversation if ctx else "", actor=ctx.speaker if ctx else "")
+    runner.start_reviews(t, [(backend, model)], asked=True)
+    thread = f" A summary will be in its thread <#{t['thread_id']}>." if t.get("thread_id") else ""
+    return (f"Started a review of {url} by {tier} ({backend}: {model}), ticket #{t['id']}. It reads the code without "
+            f"changing anything, then posts its findings on the PR as comments on the code.{thread}")
 
 
 def resolve_target(repository: str | None, project_name: str, objective: str) -> tuple[str, str | None]:
@@ -325,6 +422,8 @@ _THREAD_INTENTS = (
                 r"drop (?:it|this))(?: (?:it|this|the branch|everything))?\W*", re.I), "discard"),
     (re.compile(r"(?:please\s+)?(?:address|fix|handle|apply|act on)(?: (?:the|this|that|those|its))?(?: second[- ]opinion)?"
                 r" (?:review|reviews|review comments|review findings|findings)\W*", re.I), "review"),
+    (re.compile(r"(?:please\s+)?(?:re-?review|review|check)(?: (?:it|this|the pr|this pr|the pull request))?"
+                r"(?: again| once more)?\W*", re.I), "rereview"),
     (re.compile(r"(?:please\s+)?(?:cancel|stop|abort|halt|kill)(?: (?:it|this|the run|the ticket))?\W*", re.I), "cancel"),
     (re.compile(r"(?:(?:ok|okay|great|thanks|thank you|cool|perfect)[\s,.!]+)*(?:please\s+)?"
                 r"(?:(?:archive|close|hide|tidy up|clean up|put away)(?: (?:the|this|this ticket'?s?))? thread|"
@@ -364,6 +463,8 @@ async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | N
     if intent == "review" and store.latest_reviews(n) and t["status"] not in store.TASK_ACTIVE:
         out = runner.address_review(n)
         return out if out.startswith("Error") else f"▶️ {out} I'll report back here."
+    if intent == "rereview" and t.get("pr_url") and (store.is_review(t) or t["status"] == "awaiting_review"):
+        return await review_pr(t["pr_url"], t["repository"], None, ctx)
     if t["status"] in store.TASK_ACTIVE:
         return (f"⏳ Ticket #{n} is still {t['status']}, so I can't pass that on yet. Send it again when the run "
                 f"finishes, or say `cancel` to stop it.")

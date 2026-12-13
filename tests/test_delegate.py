@@ -897,19 +897,20 @@ class SpecTest(DelegateTest):
         self.assertIn("queued", out.lower())
 
 
-for _name in dir(DelegateTest):  # SpecTest borrows the fixtures, not the tests
-    if _name.startswith("test_") and _name not in SpecTest.__dict__:
-        setattr(SpecTest, _name, None)
-
     # ---------- second-opinion reviews: another model reviews a ticket's PR, read-only ----------
     def _reviewers_on(self, *reviewers):
-        self.comments = []
+        self.comments, self.reviews, self.review_api_fails = [], [], False
 
         async def fake_gh_run(cwd, *args, timeout=30):
             self.gh.append(args)
             if args[:2] == ("pr", "comment"):
                 with open(args[args.index("--body-file") + 1], encoding="utf-8") as f:
                     self.comments.append((args[2], f.read()))
+            if args[:1] == ("api",):
+                if self.review_api_fails:
+                    return False, "HTTP 422: Line could not be resolved"
+                with open(args[args.index("--input") + 1], encoding="utf-8") as f:
+                    self.reviews.append((args[3], json.load(f)))
             return True, "ok"
         runner._gh_run = fake_gh_run
         os.environ["FAKE_OPENCODE"] = "review"
@@ -985,11 +986,155 @@ for _name in dir(DelegateTest):  # SpecTest borrows the fixtures, not the tests
         run(drain())
         self.assertEqual(oc_calls(), [])
 
+    def _lines_in_diff(self, lines):
+        async def fake_lines(checkout, base):
+            return lines
+        real, runner._commentable_lines = runner._commentable_lines, fake_lines
+        self.addCleanup(setattr, runner, "_commentable_lines", real)
+
+    def test_review_findings_go_on_the_lines_of_code(self):
+        self._reviewers_on()
+        os.environ["FAKE_OPENCODE"] = "review_inline"
+        self._lines_in_diff({"src/nav.ts": {1, 2, 3, 4}})
+        t = self.delegate()
+        run(drain())
+        t = store.get_task(t["id"])
+        ((endpoint, data),) = self.reviews
+        self.assertEqual(endpoint, "repos/MrBubsters/demo/pulls/7/reviews")
+        self.assertEqual((data["event"], len(data["commit_id"])), ("COMMENT", 40))
+        self.assertEqual(data["comments"], [{"path": "src/nav.ts", "line": 3, "side": "RIGHT",
+                                             "body": "Water tiles are never marked blocked."}])
+        # A finding on a line the PR didn't touch can't be a comment on the code: it goes in the summary.
+        self.assertIn("Verdict: changes requested", data["body"])
+        self.assertIn("`docs/nav.md:40`: This page still says walls are ignored.", data["body"])
+        self.assertNotIn("```", data["body"])
+        self.assertEqual(self.comments, [])
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((payload["verdict"], payload["inline"], payload["comments"]), ("changes", 1, 2))
+        # Discord and "address the review" get every finding, as text.
+        self.assertIn("`src/nav.ts:3`: Water tiles", review["result"])
+        self.assertIn("with 1 comment(s) on the code", self.posts[-1]["text"])
+        self.assertIn("Water tiles", self.posts[-1]["text"])
+
+    def test_review_is_one_comment_when_github_refuses_the_line_comments(self):
+        self._reviewers_on()
+        self.review_api_fails = True
+        os.environ["FAKE_OPENCODE"] = "review_inline"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        t = self.delegate()
+        run(drain())
+        ((url, body),) = self.comments
+        self.assertIn("`src/nav.ts:3`: Water tiles", body)
+        self.assertIn("`docs/nav.md:40`", body)
+        payload = json.loads(store.task_runs(t["id"])[-1]["payload"])
+        self.assertEqual((payload["posted"], payload["inline"]), (True, 0))
+        self.assertIn("422", payload["post_error"])
+        self.assertIn("Not all of it went on the code", self.posts[-1]["text"])
+
+    def test_owner_can_have_any_pr_reviewed(self):
+        self._reviewers_on()
+        config.AGENT_REVIEWERS = []  # no automatic reviews: this one is asked for
+        os.environ["FAKE_OPENCODE"] = "review_inline"
+        self._lines_in_diff({"src/nav.ts": {3}})
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=_repo, capture_output=True, text=True).stdout.strip()
+
+        async def fake_info(url):
+            return {"title": "Teach the bot about water", "body": "Marks water blocked.", "author": {"login": "kim"},
+                    "baseRefName": "main", "headRefOid": head}
+
+        async def fake_fetch(repo, url, base):
+            return head
+        for name, fake in (("pr_info", fake_info), ("_fetch_pr_head", fake_fetch)):
+            self.addCleanup(setattr, runner, name, getattr(runner, name))
+            setattr(runner, name, fake)
+        said = "create a review agent to review this pr using the cheap model: https://github.com/MrBubsters/demo/pull/9"
+
+        async def ask(text, tool="open_ticket", args=None):
+            out = await REGISTRY.run(tool, args or {"objective": f"Review the pull request: {text[-40:]}",
+                                                    "repository": "demo", "kind": "report", "worker": "strong"},
+                                     ToolContext(extra={"user_text": text}))
+            await runner.wait_all()
+            return out
+        # The router model reached for a report ticket; it becomes a review posted on the PR.
+        out = run(ask(said))
+        self.assertIn("Started a review of https://github.com/MrBubsters/demo/pull/9 by cheap", out)
+        (t,) = store.list_tasks()
+        self.assertEqual((t["mode"], t["status"], t["pr_url"], t["model"]),
+                         ("review", "awaiting_review", "https://github.com/MrBubsters/demo/pull/9", "openai/gpt-6-luna"))
+        self.assertEqual([r for r in store.task_runs(t["id"]) if not store.reviewer_of(r)], [])  # no worker run
+        (call,) = oc_calls()
+        self.assertIn("its author (kim)", call["prompt"])
+        self.assertIn("Teach the bot about water", call["prompt"])
+        ((endpoint, data),) = self.reviews
+        self.assertEqual((endpoint, data["commit_id"]), ("repos/MrBubsters/demo/pulls/9/reviews", head))
+        self.assertIn("Review #", self.threads[-1][1])
+        last = self.posts[-1]
+        self.assertNotIn("address_review", [a["tool"] for a in last["actions"]])
+        self.assertNotIn("merge_pr", [a["tool"] for a in last["actions"]])
+        # Asked again in its thread: the same ticket reviews the same commit again.
+        async def again():
+            said = await delegate.thread_message(t["thread_id"], "review it again", ToolContext())
+            await runner.wait_all()
+            return said
+        out = run(again())
+        self.assertIn(f"ticket #{t['id']}", out)
+        self.assertEqual((len(store.list_tasks()), len(self.reviews)), (1, 2))
+        # There is no worker to follow up with, and its PR is someone else's to close.
+        self.assertIn("only reviews", runner.address_review(t["id"]))
+        self.assertIn("only reviews", runner.continue_task(t["id"], "now fix the water tiles"))
+        self.gh.clear()
+        self.assertIn("left as it is", run(runner.discard(t["id"])))
+        self.assertEqual(self.gh, [])
+
+    def test_what_counts_as_asking_for_a_review(self):
+        link = "https://github.com/MrBubsters/demo/pull/9"
+        for text in (f"create a review agent to review this pr using a strong gpt model: {link}",
+                     f"start a review agent using gpt on this pr: {link}", "review PR 9 in demo", f"have opus review {link}"):
+            self.assertTrue(delegate.wants_review(text), text)
+        for text in (f"address the review on {link}", "review the readme and fix the typos", f"fix the bug in {link}",
+                     "review my notes from today", f"what does {link} change?"):
+            self.assertFalse(delegate.wants_review(text), text)
+
+    def test_reviewer_output_is_split_into_summary_and_line_comments(self):
+        summary, comments = runner.split_review(
+            'Verdict: approve\nFine.\n```json\n{"comments": [{"path": "./a.py", "line": "7", "body": "Nit."},'
+            ' {"path": "b.py", "line": 0, "body": "bad line"}, {"file": "c.py", "line": 2, "comment": "Alias."}]}\n```')
+        self.assertEqual(summary, "Verdict: approve\nFine.")
+        self.assertEqual(comments, [{"path": "a.py", "line": 7, "body": "Nit."}, {"path": "c.py", "line": 2, "body": "Alias."}])
+        text = "Verdict: approve\n```python\nprint(1)\n```"  # code in the review is not a findings block
+        self.assertEqual(runner.split_review(text), (text, []))
+        self.assertEqual(runner.split_review("Verdict: approve\n```json\n{broken\n```")[1], [])
+
+    def test_lines_a_review_can_comment_on(self):
+        repo = tempfile.mkdtemp()
+        git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+        git("init", "-q", "-b", "main")
+        git("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "init")
+        with open(os.path.join(repo, "a.py"), "w") as f:
+            f.write("".join(f"line {i}\n" for i in range(1, 21)))
+        with open(os.path.join(repo, "gone.py"), "w") as f:
+            f.write("x\n")
+        git("add", "-A")
+        git("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "base")
+        git("checkout", "-q", "-b", "pr")
+        with open(os.path.join(repo, "a.py"), "w") as f:
+            f.write("".join(("changed\n" if i == 10 else f"line {i}\n") for i in range(1, 21)) + "+++ not a header\n")
+        os.remove(os.path.join(repo, "gone.py"))
+        git("add", "-A")
+        git("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "change")
+        lines = run(runner._commentable_lines(repo, "main"))
+        self.assertEqual(lines, {"a.py": {7, 8, 9, 10, 11, 12, 13, 18, 19, 20, 21}})
+
     def test_verdict_line(self):
         self.assertEqual(runner.verdict_of("Verdict: approve\nLooks right."), "approve")
         self.assertEqual(runner.verdict_of("**Verdict:** changes requested"), "changes")
         self.assertIsNone(runner.verdict_of("Some thoughts."))
 
+
+for _name in dir(DelegateTest):  # SpecTest borrows the fixtures, not the tests
+    if _name.startswith("test_") and _name not in SpecTest.__dict__:
+        setattr(SpecTest, _name, None)
 
 def oc_calls() -> list[dict]:
     if not os.path.exists(_oc_log):

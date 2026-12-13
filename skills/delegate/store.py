@@ -75,6 +75,11 @@ def is_report(t: dict) -> bool:
     return t.get("mode") == "report"
 
 
+def is_review(t: dict) -> bool:
+    """A ticket that only reviews a PR it didn't open: no worker, no worktree, and the branch isn't ours."""
+    return t.get("mode") == "review"
+
+
 _STOPWORDS = {"a", "an", "the", "to", "for", "of", "in", "on", "and", "or", "with", "this", "that", "it", "is",
               "be", "should", "please", "so", "into", "from", "by", "as", "at", "its", "our", "my", "your", "we", "i"}
 
@@ -153,15 +158,17 @@ def conventional_title(title: str, fallback: str, polish: bool = False) -> str:
 # ---------- tasks ----------
 def create_task(objective: str, repository: str, tier: str, backend: str, model: str, origin: str = "discord",
                 origin_key: str | None = None, verify_cmd: str | None = None, issue: int | None = None,
-                mode: str = "change", pr_type: str | None = None) -> dict:
+                mode: str = "change", pr_type: str | None = None, queued: bool = True) -> dict:
+    """A new ticket, with its first run queued for a worker (queued=False: no run, for review-only tickets)."""
     now = ts()
     cur = db.conn.execute(
         "INSERT INTO agent_tasks(objective,repository,tier,backend,model,origin,origin_key,verify_cmd,issue,mode,"
         "pr_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (objective.strip(), repository, tier, backend, model, origin, origin_key, verify_cmd or None, issue or None,
-         "report" if mode == "report" else "change", pr_type or pr_type_for(objective), now, now))
+         mode if mode in ("report", "review") else "change", pr_type or pr_type_for(objective), now, now))
     task_id = cur.lastrowid
-    db.conn.execute("INSERT INTO agent_runs(task_id,prompt,created_at) VALUES(?,?,?)", (task_id, objective.strip(), now))
+    if queued:
+        db.conn.execute("INSERT INTO agent_runs(task_id,prompt,created_at) VALUES(?,?,?)", (task_id, objective.strip(), now))
     db.conn.commit()
     return get_task(task_id)
 
@@ -259,6 +266,11 @@ def latest_reviews(task_id: int) -> list[dict]:
     return out[::-1]
 
 
+def task_for_pr(pr_url: str) -> dict | None:
+    """The newest ticket attached to this PR (its own PR, or one it reviews)."""
+    return _row(db.conn.execute("SELECT * FROM agent_tasks WHERE pr_url=? ORDER BY id DESC", (pr_url,)))
+
+
 def get_run(run_id: int) -> dict | None:
     return _row(db.conn.execute("SELECT * FROM agent_runs WHERE id=?", (run_id,)))
 
@@ -318,6 +330,6 @@ def describe(t: dict, live: dict | None = None) -> str:
         bits.append(t["pr_url"])
     if t["cost_usd"]:
         bits.append(f"${t['cost_usd']:.2f}")
-    kind = " report" if is_report(t) else ""
+    kind = " report" if is_report(t) else " review" if is_review(t) else ""
     return (f"{icon} ticket #{t['id']}{kind} {t['repository']} ({t['tier']}: {t['model']}) {' · '.join(bits)} — "
             f"{t['objective'][:70]}")

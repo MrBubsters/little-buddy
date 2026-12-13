@@ -58,6 +58,14 @@ if scenario == "exit1":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": "README updated and PR opened."}})
     step_finish(0.02)
     sys.exit(1)
+if scenario == "review_inline":
+    emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": (
+          "Verdict: changes requested\n\nThe fix is close, but two things need work.\n\n```json\n"
+          '{"comments": [{"path": "src/nav.ts", "line": 3, "body": "Water tiles are never marked blocked."},\n'
+          '              {"path": "./docs/nav.md", "line": 40, "body": "This page still says walls are ignored."}]}\n'
+          "```")}})
+    step_finish(0.03)
+    sys.exit(0)
 if scenario == "review":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg,
           "text": "Verdict: changes requested\n\n1. `nav.py:12`: water tiles are never marked blocked."}})
