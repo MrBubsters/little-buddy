@@ -66,6 +66,21 @@ if scenario == "review_inline":
           "```")}})
     step_finish(0.03)
     sys.exit(0)
+if scenario == "review_blocking":  # labelled findings, the minor one written first
+    emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": (
+          "Verdict: changes requested\n\nOne thing has to change.\n\n```json\n"
+          '{"comments": [{"path": "src/nav.ts", "line": 3, "severity": "minor", "body": "Name the constant."},\n'
+          '              {"path": "src/nav.ts", "line": 4, "severity": "Blocking", "body": "Water is walkable."}]}\n'
+          "```")}})
+    step_finish(0.03)
+    sys.exit(0)
+if scenario == "review_minor":  # nothing blocking: approved, with notes
+    emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": (
+          "Verdict: approve\n\nIt does what was asked.\n\n- **Minor:** the README still names the old flag.\n\n"
+          '```json\n{"comments": [{"path": "src/nav.ts", "line": 3, "severity": "minor", "body": "Name the constant."}]}\n'
+          "```")}})
+    step_finish(0.03)
+    sys.exit(0)
 if scenario == "review":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg,
           "text": "Verdict: changes requested\n\n1. `nav.py:12`: water tiles are never marked blocked."}})

@@ -163,7 +163,10 @@ When a run opens or updates a PR, each reviewer in turn:
 - finds the checkout ready to test: the assistant first installs its dependencies and runs the repository's
   checks (see below), and tells the reviewer what it saw;
 - reads the diff and surrounding code, may run the tests, and answers with `Verdict: approve` or
-  `Verdict: changes requested`, a summary, and its findings about particular lines of code;
+  `Verdict: changes requested`, a summary, and its findings about particular lines of code. Each finding is
+  marked **blocking** (the change doesn't do what was asked, or has a bug, security problem or data loss someone
+  would run into) or **minor** (an unlikely edge case, hardening, a test that would be good to have). It requests
+  changes only when something is blocking, and otherwise approves with its minor notes;
 - has its review posted on the PR as a GitHub review (`AGENT_REVIEW_COMMENT`, as your `gh` user), with each of those
   findings as a comment on the line it is about, and summarised in the ticket's thread.
 
@@ -191,7 +194,15 @@ by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX
 
 To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
 worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit
-is reviewed again. For any finding it disagrees with, it explains why instead of changing the code.
+is reviewed again. For any finding it disagrees with, it explains why instead of changing the code. It takes the
+blocking findings first and fixes a minor one only when that is small and safe.
+
+**Later looks are re-reviews.** A reviewer that has already reviewed the PR is given its earlier review and told
+to check which of those findings are still open, review what changed since that commit (`git diff <then>..HEAD`),
+and raise something new in code it has already reviewed only if it is blocking. Without this, every look would
+start from nothing, cover a different part of a large PR and come back with a new list. The thread says
+"re-review", and how many findings are blocking and minor. A first review of a very large PR can still miss
+things: `AGENT_REVIEW_BUDGET_USD` limits how much of it one review can read.
 
 ### Reviewing any PR on request
 

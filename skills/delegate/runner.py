@@ -81,17 +81,42 @@ The PR was made for this request:
 Check that it does what was asked, look for bugs, unhandled edge cases, security problems and missing tests, and \
 check it against the repository's CONTRIBUTING.md if there is one. Report only real problems, each with what goes \
 wrong and the fix you suggest. Leave out style nits the repository's rules don't ask for.
+Every finding is one of two kinds. BLOCKING: the change doesn't do what was asked, or it has a bug, a security \
+problem or a loss of data that someone using it as intended would run into, or it breaks a rule the repository \
+enforces. MINOR: anything else worth saying, such as an unlikely edge case, extra hardening or a test that would \
+be good to have. Finding nothing blocking is a normal result: don't raise the bar for the author with each look. \
+Report everything you find now, in this one review, so that a later look has nothing left to add.{again}
 Your final message IS the review. {owner}'s assistant posts it on the PR as a GitHub review, with each finding about \
 specific code as a comment on that line. It has two parts:
 1. The summary, GitHub markdown, under 3000 characters. Its first line is exactly `Verdict: approve` or \
-`Verdict: changes requested`; then your overall assessment, most severe problem first, and any finding that isn't \
-about particular lines. If you found nothing, say so in one line.
-2. Then a fenced ```json block with the findings about particular lines, most severe first:
-{{"comments": [{{"path": "src/app.py", "line": 42, "body": "What goes wrong, and the fix."}}]}}
+`Verdict: changes requested`: request changes only when at least one finding is blocking, and approve otherwise, \
+minor findings included. Then your overall assessment, most severe problem first, and any finding that isn't \
+about particular lines, each starting with `Blocking:` or `Minor:`. If you found nothing, say so in one line.
+2. Then a fenced ```json block with the findings about particular lines, blocking ones first:
+{{"comments": [{{"path": "src/app.py", "line": 42, "severity": "blocking", "body": "What goes wrong, and the fix."}}]}}
 `path` is relative to the repository root. `line` is the line number in the PR's version of the file (the new side \
 of the diff) and should be a line the PR adds or changes, or within 3 lines of one: GitHub only accepts comments \
-there, and others are moved into the summary. Each body stands on its own, in GitHub markdown. Don't repeat these \
-findings in the summary. With no line findings, the block is {{"comments": []}}."""
+there, and others are moved into the summary. `severity` is "blocking" or "minor". Each body stands on its own, in \
+GitHub markdown. Don't repeat these findings in the summary. With no line findings, the block is {{"comments": []}}."""
+
+# Added to REVIEW_PROMPT when this reviewer has already reviewed an earlier commit of the PR. Without it every look
+# starts from nothing, covers a different part of a large PR and comes back with a new list.
+REVIEW_AGAIN = """
+This is a RE-REVIEW: you reviewed this PR before, at commit {previous}, and your review is below. Work in this order:
+1. Go through your earlier findings and check each against the code as it is now. Report again, as they stand \
+now, only the ones that are still open; a short line in the summary says how many were dealt with.
+2. {since}
+3. Code that hasn't changed since your earlier review has had its review. Raise something new in it only if it is \
+blocking, and say that you missed it before; don't look for more minor findings there.
+If your earlier findings are dealt with and the new changes are sound, approve.
+Your earlier review:
+<<<
+{review}
+>>>"""
+_SINCE_DIFF = "Review what has changed since then: `git diff {previous}..HEAD`."
+_SINCE_UNCHANGED = "The PR has not changed since then, so there is nothing new to review: go on to step 3."
+_SINCE_REWRITTEN = ("The branch was rebased or rewritten since then, so there is no diff from that commit: use your "
+                    "earlier review to tell which parts of the change you have already covered.")
 
 REVIEW_PREPARED = """
 Before you started, {owner}'s assistant prepared this checkout and ran these commands in it, at this commit:
@@ -100,7 +125,8 @@ Before you started, {owner}'s assistant prepared this checkout and ran these com
 
 REVIEW_FOLLOWUP = """A second-opinion review of your pull request came back. Address each finding you agree with: \
 fix it, run the tests, commit and push to the same branch. For any finding you disagree with, say why in your \
-final message instead of changing the code.
+final message instead of changing the code. Findings marked blocking come first; fix one marked minor only when \
+the fix is small and safe, and otherwise say that you left it.
 
 {reviews}"""
 
@@ -955,9 +981,34 @@ def split_review(text: str) -> tuple[str, list[dict]]:
             except (TypeError, ValueError):
                 continue
             if path and body and line > 0:
-                comments.append({"path": path, "line": line, "body": body[:4000]})
+                severity = _severity(c.get("severity"))
+                comments.append({"path": path, "line": line, "body": body[:4000],
+                                 **({"severity": severity} if severity else {})})
+        comments.sort(key=lambda c: c.get("severity") != "blocking")  # blocking first, otherwise as written
         return (text[:m.start()] + text[m.end():]).strip(), comments
     return text, []
+
+
+def _severity(value) -> str | None:
+    """'blocking' / 'minor' from a reviewer's label, None when it gave none we know."""
+    word = str(value or "").strip().lower()
+    return "blocking" if word.startswith("block") else "minor" if word.startswith("minor") else None
+
+
+def _labelled(comment: dict) -> str:
+    """A line finding's text, starting with its kind when the reviewer gave one."""
+    label = {"blocking": "**Blocking:** ", "minor": "**Minor:** "}.get(comment.get("severity"), "")
+    return label + comment["body"]
+
+
+_SUMMARY_FINDING = re.compile(r"^[\s>*_\-\d.)]*(blocking|minor)(?![a-z])[*_]*\s*:", re.I | re.M)
+
+
+def count_findings(summary: str, comments: list[dict]) -> tuple[int, int]:
+    """(blocking, minor) findings in a review: its labelled line comments plus the summary's `Blocking:` /
+    `Minor:` lines. Findings the reviewer didn't label aren't counted."""
+    kinds = [c.get("severity") for c in comments] + [m[1].lower() for m in _SUMMARY_FINDING.finditer(summary or "")]
+    return kinds.count("blocking"), kinds.count("minor")
 
 
 def render_review(summary: str, comments: list[dict]) -> str:
@@ -965,7 +1016,7 @@ def render_review(summary: str, comments: list[dict]) -> str:
     is kept as the run's result, shown in Discord and handed to the worker by "address the review"."""
     if not comments:
         return summary
-    return summary + "\n\n**On the code:**\n" + "\n".join(f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments)
+    return summary + "\n\n**On the code:**\n" + "\n".join(f"- `{c['path']}:{c['line']}`: {_labelled(c)}" for c in comments)
 
 
 def diff_lines(diff: str) -> dict[str, set[int]]:
@@ -1073,7 +1124,7 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     else:
         author = f"another AI coding agent ({t['backend']}:{t['model']})"
         objective = " ".join(t["objective"].split())
-    lines, checks = None, []
+    lines, checks, earlier = None, [], _earlier_review(task_id, who, head)
     try:
         await _git(repo, "worktree", "add", "--detach", checkout, head)
         lines = await _commentable_lines(checkout, base)
@@ -1082,7 +1133,8 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
             checks = await prepare_review_checkout(checkout, artifacts_dir(t, run))
         system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
                                       head=head[:12], base=base, objective=objective,
-                                      prepared=review_prepared_note(checks))
+                                      prepared=review_prepared_note(checks),
+                                      again=await _review_again(checkout, earlier))
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
@@ -1094,9 +1146,12 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     summary, comments = split_review(o.text) if o.ok else (o.text, [])
     text = render_review(summary, comments) if o.ok else o.text
     verdict = verdict_of(summary) if o.ok else None
+    blocking, minor = count_findings(summary, comments) if o.ok else (0, 0)
     payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False, "inline": 0,
-               "comments": len(comments),
+               "comments": len(comments), "blocking": blocking, "minor": minor,
                "checks": [{"command": c["command"], "kind": c["kind"], "passed": c["passed"]} for c in checks]}
+    if earlier:
+        payload["previous_head"] = earlier["head"]
     if o.ok and (config.AGENT_REVIEW_COMMENT or asked):
         posted, inline, note = await post_review(t, who, head, summary, comments, lines)
         payload.update(posted=posted, inline=inline)
@@ -1121,12 +1176,42 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     return store.get_run(run["id"])
 
 
+def _earlier_review(task_id: int, who: str, head: str) -> dict | None:
+    """This reviewer's latest finished review of the ticket's PR, at an earlier commit or (when the owner asks
+    for another look) the same one: {"head", "text", "is_same_commit"}."""
+    for r in reversed(store.task_runs(task_id)):
+        if store.reviewer_of(r) != who or r["status"] != "completed" or not (r.get("result") or "").strip():
+            continue
+        seen = json.loads(r.get("payload") or "{}").get("head")
+        if seen:
+            return {"head": seen, "text": r["result"].strip(), "is_same_commit": seen == head}
+    return None
+
+
+async def _review_again(checkout: str, earlier: dict | None) -> str:
+    """The part of the reviewer's instructions that makes a later look a re-review ('' for a first review)."""
+    if not earlier:
+        return ""
+    previous = earlier["head"][:12]
+    if earlier["is_same_commit"]:
+        since = _SINCE_UNCHANGED
+    elif await _git_ok(checkout, "merge-base", "--is-ancestor", earlier["head"], "HEAD"):
+        since = _SINCE_DIFF.format(previous=previous)
+    else:
+        since = _SINCE_REWRITTEN
+    return REVIEW_AGAIN.format(previous=previous, since=since, review=earlier["text"][:6000])
+
+
 def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payload: dict) -> str:
-    head = f"Ticket #{t['id']} ({t['repository']}): review by {who}"
+    kind = "re-review" if payload.get("previous_head") else "review"
+    head = f"Ticket #{t['id']} ({t['repository']}): {kind} by {who}"
     if not o.ok:
         hint = f"\n{o.error_hint}" if o.error_hint else ""
         return f"⚠️ {head} failed: {o.text[:300].strip()}{hint}"
     word = {"approve": "approves ✅", "changes": "requests changes ✏️"}.get(payload.get("verdict"), "is in")
+    blocking, minor = payload.get("blocking") or 0, payload.get("minor") or 0
+    if blocking or minor:  # how serious it is, so "changes requested" can be told from a few notes
+        word += " (" + ", ".join(f"{n} {kind}" for n, kind in ((blocking, "blocking"), (minor, "minor")) if n) + ")"
     body = text.strip()
     body = body if len(body) <= 1500 else body[:1500] + f"… (full review on the PR and in `!ticket {t['id']}`)"
     lines = [f"🔍 {head} {word}", body]
@@ -1169,7 +1254,7 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
         body = render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
                                                          "changed lines):") + footer
         data = {"commit_id": head, "event": "COMMENT", "body": body[:60000],
-                "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
+                "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": _labelled(c)}
                              for c in on_code]}
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
             json.dump(data, f)
