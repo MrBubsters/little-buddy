@@ -32,7 +32,6 @@ CREATE TABLE IF NOT EXISTS jobs(
 );
 """)
 db.add_column("jobs", "area", "TEXT NOT NULL DEFAULT 'main'")  # the channel it was set up in
-db.add_column("jobs", "anchor_day", "INTEGER")  # day of month a monthly/yearly job was set for (see db.shift)
 
 
 def add(title: str, payload: str, at: datetime, action: str = "agent", recurrence: str = "none",
@@ -66,6 +65,9 @@ def cancel(job_id: int) -> bool:
 def describe(j: dict) -> str:
     rep = "" if j["recurrence"] == "none" else f" (repeats {j['recurrence']})"
     return f"⚙️ job #{j['id']} {j['title']} — next {db.pretty(j['next_run'])}{rep} [{j['action']}]"
+
+
+db.add_column("jobs", "anchor_day", "INTEGER")  # day of month a monthly/yearly job was set for (see db.shift)
 
 
 def _reschedule(j: dict) -> None:
