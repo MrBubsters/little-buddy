@@ -16,7 +16,7 @@ GUIDE = """This machine: for questions about the server the assistant runs on (i
 memory, disk, GPU or VRAM), call server_info and answer from its result."""
 
 
-@command("!help", "this message")
+@command("!help", "this message", owner_only=False)
 def _help_cmd(args: str, ctx) -> str:
     cmds = "\n".join(f"`{c.name}` {c.help}" for c in sorted(skills.COMMANDS.values(), key=lambda c: c.name))
     return (f"**{config.BOT_NAME}**: just talk to me normally. Ask questions, think out loud, have me remember "
@@ -25,7 +25,7 @@ def _help_cmd(args: str, ctx) -> str:
             f"went\", \"remember my sister Ana's birthday is March 4\"\n\n{cmds}\n📆 = synced with Google Calendar")
 
 
-@command("!reset", "clear this chat's history (items, memories and jobs are kept)")
+@command("!reset", "clear this chat's history (items, memories and jobs are kept)", owner_only=False)
 def _reset_cmd(args: str, ctx) -> str:
     db.clear_messages(ctx.conversation)
     return "Chat history cleared (items, memories and jobs kept)."

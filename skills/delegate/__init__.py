@@ -523,7 +523,7 @@ async def _cancel_cmd(args: str, ctx) -> str:
 
 @command("!continue", "follow up on a coding ticket: `!continue <n> <what to do next>`")
 def _continue_cmd(args: str, ctx) -> str:
-    n, _, rest = args.strip().partition(" ")
+    n, rest = (args.split(None, 1) + ["", ""])[:2]
     return runner.continue_task(_num(n), rest) if _num(n) and rest.strip() else "Usage: `!continue <number> <message>`"
 
 
@@ -536,6 +536,7 @@ async def _gated(name: str, args: str, ctx) -> str:
     from core.tools import REGISTRY
     if not _num(args):
         return f"Usage: `!{name.split('_')[0]} <ticket number>`"
+    ctx.extra["ticket_chosen"] = _num(args)  # the command itself names the ticket
     return await REGISTRY.run(name, {"ticket": _num(args)}, ctx)
 
 

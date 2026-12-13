@@ -36,7 +36,7 @@ def _client():
     return httpx.AsyncClient(headers=_UA, timeout=20, follow_redirects=True)
 
 
-@tool(enabled=_enabled)
+@tool(enabled=_enabled, owner_only=False)
 async def web_search(query: str, max_results: int = 5) -> str:
     """Search the web. Returns titles, links and snippets."""
     async with _client() as c:
@@ -55,7 +55,7 @@ async def web_search(query: str, max_results: int = 5) -> str:
     return "\n".join(results) or "No results."
 
 
-@tool(enabled=_enabled)
+@tool(enabled=_enabled, owner_only=False)
 async def read_webpage(url: Annotated[str, "Full http(s) URL."]) -> str:
     """Fetch a web page and return its readable text."""
     if urlparse(url).scheme not in ("http", "https"):
