@@ -178,7 +178,8 @@ def _gist(text: str) -> str:
 
 
 def _same_ask(a: str, b: str) -> bool:
-    """Two wordings of one objective: most of their meaningful words are shared."""
+    """Two wordings of one objective: the words they share are at least half of all the distinct meaningful
+    words in both."""
     words_a, words_b = (set(_gist(x).split()) - _STOPWORDS for x in (a, b))
     if not words_a or not words_b:
         return _gist(a) == _gist(b)
@@ -309,18 +310,27 @@ def run_budget(run: dict) -> float:
     return config.AGENT_REVIEW_BUDGET_USD if reviewer_of(run) else config.AGENT_MAX_BUDGET_USD
 
 
-_SPENT_NOTHING = ("auth", "limit")  # refused before any work: no cost reported, and none incurred
+# Errors of runs cut off mid-way: their row may not show the work done (a stopped run's counts are lost).
+_CUT_OFF = ("timeout", "stopped", "interrupted by restart")
+
+
+def _cost_unknown(run: dict) -> bool:
+    """A run that started, did work or was cut off, and ended without reporting what it cost. One that failed
+    before doing anything (the CLI didn't start, the first request failed) cost nothing."""
+    if not run["started_at"] or run["status"] == "completed":
+        return False
+    return run["error"] in _CUT_OFF or bool(run["turns"] or run["tools"])
 
 
 def month_spend() -> float:
-    """What this month's finished runs cost. A run that started but ended without reporting a cost (timed out,
-    stopped, crashed, interrupted by a restart) is charged its full budget, since what it spent is unknown."""
+    """What this month's finished runs cost. A run whose cost is unknown (timed out, stopped, interrupted by a
+    restart, or failed after doing some work) is charged its full budget."""
     rows = db.conn.execute("SELECT * FROM agent_runs WHERE finished_at LIKE ?", (ts()[:7] + "%",))
     total = 0.0
     for r in map(dict, rows):
         if r["cost_usd"]:
             total += r["cost_usd"]
-        elif r["started_at"] and r["status"] != "completed" and r["error"] not in _SPENT_NOTHING:
+        elif _cost_unknown(r):
             total += run_budget(r)
     return total
 

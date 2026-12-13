@@ -36,11 +36,11 @@ class BudgetTest(unittest.TestCase):
         return store.get_run(r["id"])
 
     def finished_run(self, status: str, cost: float | None, error: str | None = None, started: bool = True,
-                     prompt: str = "work") -> None:
+                     prompt: str = "work", turns: int | None = None, tools: int | None = None) -> None:
         t = store.list_tasks()[0] if store.list_tasks() else self.delegate()
         r = store.add_run(t["id"], prompt)
         store.update_run(r["id"], status=status, cost_usd=cost, error=error, finished_at=store.ts(),
-                         started_at=store.ts() if started else None)
+                         started_at=store.ts() if started else None, turns=turns, tools=tools)
 
     # ---------- the monthly budget ----------
     def test_running_runs_reserve_their_budget(self):
@@ -83,10 +83,30 @@ class BudgetTest(unittest.TestCase):
         self.finished_run("cancelled", None, "stopped")                      # stopped by the owner
         self.finished_run("failed", None, "interrupted by restart")
         self.finished_run("failed", 0.0, "timeout", prompt=f"{store.REVIEW_MARK}claude:opus] pr")  # a review
-        self.finished_run("failed", 0.0, "auth")                             # refused before any work
+        self.finished_run("failed", 0.0, "auth", turns=0, tools=0)           # refused before any work
         self.finished_run("cancelled", None, started=False)                  # cancelled while queued
         self.finished_run("failed", 1.5, "timeout")                          # OpenCode reports as it goes
         self.assertAlmostEqual(store.month_spend(), 0.42 + 5 + 5 + 5 + 1 + 1.5)
+
+    def test_run_that_failed_before_doing_any_work_costs_nothing(self):
+        self.finished_run("failed", 0.0, "error", turns=0, tools=0)          # the CLI didn't start
+        self.finished_run("failed", 0.0, "transient", turns=0, tools=0)      # the first request failed
+        self.assertEqual(store.month_spend(), 0)
+
+    def test_run_that_crashed_after_doing_work_counts_its_full_budget(self):
+        self.finished_run("failed", 0.0, "error", turns=0, tools=4)          # claude: tools counted, no result
+        self.finished_run("failed", 0.0, "transient", turns=2, tools=0)      # opencode: steps, no cost reported
+        self.assertAlmostEqual(store.month_spend(), 2 * config.AGENT_MAX_BUDGET_USD)
+
+    def test_launch_failure_end_to_end_costs_nothing(self):
+        real_path = config.CLAUDE_PATH
+        config.CLAUDE_PATH = os.path.join(base._tmp, "no-such-claude")
+        self.addCleanup(setattr, config, "CLAUDE_PATH", real_path)
+        t = self.delegate()
+        run(drain())
+        (r,) = store.task_runs(t["id"])
+        self.assertEqual((r["status"], r["error"]), ("failed", "error"))
+        self.assertEqual(store.month_spend(), 0)
 
     def test_cancelled_run_is_not_free(self):
         self.budget(monthly=50.0)
