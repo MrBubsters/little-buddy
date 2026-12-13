@@ -36,11 +36,6 @@ def _text(raw_html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n", s).strip()
 
 
-def _client():
-    import httpx
-    return httpx.AsyncClient(headers=_UA, timeout=20, follow_redirects=True)
-
-
 def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """False for loopback, private, link-local, carrier-grade NAT, multicast, reserved and other special ranges."""
     embedded = getattr(address, "ipv4_mapped", None) or getattr(address, "sixtofour", None)
@@ -93,6 +88,11 @@ async def _fetch(client, target, addresses: list[str]):
         except httpx.ConnectError:
             if address == addresses[-1]:
                 raise
+
+
+def _client():
+    import httpx
+    return httpx.AsyncClient(headers=_UA, timeout=20, follow_redirects=True)
 
 
 @tool(enabled=_enabled)
