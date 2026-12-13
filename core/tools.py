@@ -11,6 +11,7 @@
 The JSON schema is generated from the signature: type hints give types, `Literal` gives enums,
 `Annotated[..., "text"]` gives descriptions, and parameters without defaults are required.
 A parameter named `ctx` receives the ToolContext (who is asking, in which mode, ...).
+Only the owner can use a tool unless it is registered with `owner_only=False` (then guests can too).
 Functions may be sync or async. Return a short string the model can read.
 """
 import difflib
@@ -45,7 +46,7 @@ class Tool:
     fn: Callable
     skill: str = ""
     writes: bool = False        # changes state: the result is shown to the user as a receipt
-    owner_only: bool = False    # hidden from guests
+    owner_only: bool = True     # hidden from guests unless False
     enabled: Callable[[], bool] | None = None
     wants_ctx: bool = False
     accepts_any: bool = False
@@ -222,7 +223,7 @@ def _schema_for(hint: Any) -> dict:
 
 
 def build_tool(fn: Callable, *, name: str | None = None, description: str | None = None, writes=False,
-               owner_only=False, enabled=None, confirm=None, aliases: dict | None = None) -> Tool:
+               owner_only=True, enabled=None, confirm=None, aliases: dict | None = None) -> Tool:
     sig = inspect.signature(fn)
     hints = typing.get_type_hints(fn, include_extras=True)
     props, required, wants_ctx, accepts_any = {}, [], False, False

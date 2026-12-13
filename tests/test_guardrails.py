@@ -577,5 +577,120 @@ class DiscordAdapterTest(unittest.TestCase):
         self.assertEqual([a["tool"] for a in asked], ["button_test"])
 
 
+class GuestAccessTest(unittest.TestCase):
+    """Guests (ALLOWED_USER_IDS) chat and use harmless tools; everything else is the owner's."""
+    GUEST_COMMANDS = {"!help", "!reset"}
+    GUEST_TOOLS = {"calculate", "web_search", "read_webpage"}
+
+    def setUp(self):
+        reset()
+        self.limit, config.RATE_LIMIT_PER_MINUTE = config.RATE_LIMIT_PER_MINUTE, 0
+
+    def tearDown(self):
+        config.RATE_LIMIT_PER_MINUTE = self.limit
+
+    def test_guests_can_run_only_the_commands_meant_for_them(self):
+        ran, originals = [], {name: c.fn for name, c in skills.COMMANDS.items()}
+        fake = FakeLLM()
+        llm.set_provider(fake)
+        try:
+            for name, c in skills.COMMANDS.items():
+                c.fn = lambda args, ctx, name=name: ran.append(name) or "ran"
+            for name in skills.COMMANDS:
+                reply = run(router.handle(f"{name} 1", ToolContext(conversation="g", speaker="Jo", is_owner=False)))
+                if name in self.GUEST_COMMANDS:
+                    self.assertEqual(reply, "ran", name)
+                else:
+                    self.assertEqual(reply, f"Only the owner can use `{name}`.", name)
+        finally:
+            for name, fn in originals.items():
+                skills.COMMANDS[name].fn = fn
+        self.assertEqual(sorted(ran), sorted(self.GUEST_COMMANDS))
+        self.assertEqual(fake.calls, [])  # a refused command never reaches the model
+
+    def test_owner_commands_are_refused_for_guests(self):
+        ctx = ToolContext(conversation="c")
+        REGISTRY.add(build_tool(lambda what: f"Wiped {what}.", name="wipe_test", writes=True,
+                                confirm=lambda a, c: f"Wipe {a['what']}?"))
+        try:
+            action = confirm.request("wipe_test", {"what": "cache"}, ctx, "Wipe cache?")
+            guest = lambda: ToolContext(conversation="g", speaker="Jo", is_owner=False)  # noqa: E731
+            for text in (f"!confirm {action['id']}", f"!deny {action['id']}", "!pending", "!audit"):
+                self.assertIn("Only the owner", run(router.handle(text, guest())), text)
+            self.assertEqual(len(confirm.pending("c")), 1)
+        finally:
+            REGISTRY.tools.pop("wipe_test", None)
+
+    def test_guest_help_lists_only_guest_commands(self):
+        guest = run(router.handle("!help", ToolContext(conversation="g", speaker="Jo", is_owner=False)))
+        self.assertIn("`!help`", guest)
+        self.assertIn("`!reset`", guest)
+        self.assertNotIn("`!confirm`", guest)
+        owner = run(router.handle("!help", ToolContext(conversation="o")))
+        for name in skills.COMMANDS:
+            self.assertIn(f"`{name}`", owner)
+
+    def test_guests_can_use_only_the_tools_meant_for_them(self):
+        guest = ToolContext(conversation="g", speaker="Jo", is_owner=False)
+        self.assertEqual({t.name for t in REGISTRY.available(guest)} - self.GUEST_TOOLS, set())
+        for name, t in REGISTRY.tools.items():
+            self.assertEqual(t.owner_only, name not in self.GUEST_TOOLS, name)
+            if t.owner_only and t.is_enabled():
+                self.assertEqual(run(REGISTRY.run(name, {}, guest)), "Error: only the owner can do that.", name)
+
+    def test_tools_are_owner_only_unless_opened_to_guests(self):
+        self.assertTrue(build_tool(lambda: "ok", name="private_test").owner_only)
+        self.assertFalse(build_tool(lambda: "ok", name="public_test", owner_only=False).owner_only)
+
+
+class CommandParsingTest(unittest.TestCase):
+    def setUp(self):
+        reset()
+        skills.command("!echotest")(lambda args, ctx: f"args={args!r}")
+
+    def tearDown(self):
+        skills.COMMANDS.pop("!echotest", None)
+
+    def test_command_name_ends_at_any_whitespace(self):
+        for text in ("!echotest\nline one\nline two", "!echotest\tline one\nline two", "!echotest  line one\nline two"):
+            self.assertEqual(run(router.handle(text, ToolContext(conversation="p"))), "args='line one\\nline two'", text)
+        self.assertEqual(run(router.handle("!EchoTest", ToolContext(conversation="p"))), "args=''")
+
+    def test_update_on_its_own_line_is_logged(self):
+        llm.set_provider(FakeLLM(Reply("Nice work.")))
+        self.assertEqual(run(router.handle("!update\nshipped the thing", ToolContext(conversation="p2"))), "Nice work.")
+
+    def test_continue_keeps_the_whole_message_after_a_line_break(self):
+        from unittest import mock
+        delegate = skills.SKILLS["delegate"]
+        with mock.patch.object(delegate.runner, "continue_task", return_value="queued") as continue_task:
+            for args in ("31\ndo the thing\nand test it", "31 do the thing\nand test it", "#31\tdo the thing\nand test it"):
+                self.assertEqual(delegate._continue_cmd(args, ToolContext()), "queued")
+                continue_task.assert_called_with(31, "do the thing\nand test it")
+
+
+class TicketCommandTest(unittest.TestCase):
+    def setUp(self):
+        reset()
+        self.repos, config.AGENT_REPOS = config.AGENT_REPOS, {"demo": _tmp}
+
+    def tearDown(self):
+        config.AGENT_REPOS = self.repos
+
+    def test_ticket_command_usage_names_the_command_typed(self):
+        for name in ("!merge", "!closepr", "!discard"):
+            self.assertEqual(run(router.handle(name, ToolContext(conversation="tk"))), f"Usage: `{name} <ticket number>`")
+
+    def test_ticket_commands_count_as_naming_the_ticket(self):
+        tickets = skills.SKILLS["delegate"].store
+        for text, question in (("!closepr {}", "without merging"), ("!merge {}", "Merge "), ("!discard {}", "Discard ticket")):
+            t = tickets.create_task("Fix the thing.", "demo", "standard", "claude", "sonnet", queued=False)
+            tickets.update_task(t["id"], status="awaiting_review", pr_url="https://github.com/o/demo/pull/9",
+                                branch="agent/1-fix")
+            ctx = ToolContext(conversation="tk")
+            self.assertEqual(run(router.handle(text.format(t["id"]), ctx)), "", text)
+            self.assertIn(question, ctx.extra["pending"][0]["summary"], text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,29 +49,34 @@ class Command:
     help: str
     fn: Callable
     skill: str
+    owner_only: bool = True   # refused for guests unless the command opts in with owner_only=False
 
 
 COMMANDS: dict[str, Command] = {}
 
 
-def command(name: str, help: str = ""):
-    """Register a chat command. Handler: fn(args: str, ctx) -> str | Forward | None (sync or async)."""
+def command(name: str, help: str = "", owner_only: bool = True):
+    """Register a chat command. Handler: fn(args: str, ctx) -> str | Forward | None (sync or async).
+    Only the owner may run it unless `owner_only=False`."""
     def wrap(fn):
         mod = fn.__module__ or ""
         skill = mod.split(".")[1] if mod.startswith("skills.") else mod
-        COMMANDS[name.lower()] = Command(name.lower(), help, fn, skill)
+        COMMANDS[name.lower()] = Command(name.lower(), help, fn, skill, owner_only)
         return fn
     return wrap
 
 
 async def run_command(text: str, ctx: ToolContext):
-    """Run `!command args` if registered. Returns its result, or None if it isn't a command."""
+    """Run `!command args` if registered. Returns its result, or None if it isn't a command.
+    The name ends at any whitespace: the rest, later lines included, is the argument."""
     if not text.startswith("!"):
         return None
-    name, _, args = text.partition(" ")
+    name, args = (text.split(None, 1) + [""])[:2]
     cmd = COMMANDS.get(name.lower())
     if not cmd:
         return None
+    if cmd.owner_only and not ctx.is_owner:
+        return f"Only the owner can use `{cmd.name}`."
     result = cmd.fn(args.strip(), ctx)
     if inspect.isawaitable(result):
         result = await result

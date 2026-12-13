@@ -523,7 +523,7 @@ async def _cancel_cmd(args: str, ctx) -> str:
 
 @command("!continue", "follow up on a coding ticket: `!continue <n> <what to do next>`")
 def _continue_cmd(args: str, ctx) -> str:
-    n, _, rest = args.strip().partition(" ")
+    n, rest = (args.split(None, 1) + ["", ""])[:2]
     return runner.continue_task(_num(n), rest) if _num(n) and rest.strip() else "Usage: `!continue <number> <message>`"
 
 
@@ -532,26 +532,27 @@ async def _close_cmd(args: str, ctx) -> str:
     return await runner.close(_num(args)) if _num(args) else "Usage: `!close <number>`"
 
 
-async def _gated(name: str, args: str, ctx) -> str:
+async def _gated(name: str, command: str, args: str, ctx) -> str:
     from core.tools import REGISTRY
     if not _num(args):
-        return f"Usage: `!{name.split('_')[0]} <ticket number>`"
+        return f"Usage: `{command} <ticket number>`"
+    ctx.extra["ticket_chosen"] = _num(args)  # the command itself names the ticket
     return await REGISTRY.run(name, {"ticket": _num(args)}, ctx)
 
 
 @command("!merge", "merge a ticket's PR (asks you to confirm): `!merge <n>`")
 async def _merge_cmd(args: str, ctx) -> str:
-    return await _gated("merge_pr", args, ctx)
+    return await _gated("merge_pr", "!merge", args, ctx)
 
 
 @command("!closepr", "close a ticket's PR without merging (asks you to confirm): `!closepr <n>`")
 async def _closepr_cmd(args: str, ctx) -> str:
-    return await _gated("close_pr", args, ctx)
+    return await _gated("close_pr", "!closepr", args, ctx)
 
 
 @command("!discard", "throw a ticket's branch and PR away (asks you to confirm): `!discard <n>`")
 async def _discard_cmd(args: str, ctx) -> str:
-    return await _gated("discard_ticket", args, ctx)
+    return await _gated("discard_ticket", "!discard", args, ctx)
 
 
 @command("!archive", "archive ticket threads: `!archive <n>`, or `!archive all` for every finished or idle one")

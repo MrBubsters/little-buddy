@@ -70,7 +70,7 @@ def _eval(node, depth=0):
     raise ValueError(f"unsupported expression: {ast.dump(node)[:60]}")
 
 
-@tool
+@tool(owner_only=False)
 def calculate(expression: Annotated[str, "Python-style math, e.g. '(1250 * 0.15) / 12' or 'sqrt(2) * pi'."]) -> str:
     """Evaluate a math expression exactly (tips, budgets, unit conversions, percentages...)."""
     if len(expression) > _MAX_EXPRESSION_CHARS:
