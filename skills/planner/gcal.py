@@ -128,6 +128,13 @@ def _normalize(e: dict) -> dict:
         due, all_day = db.fmt(db.parse(start["dateTime"])), False
     else:
         due, all_day = start["date"] + "T23:59", True
+    end = e.get("end", {})
+    if "dateTime" in end:
+        end_at = db.fmt(db.parse(end["dateTime"]))
+    elif "date" in end:  # all-day: Google's end date is exclusive, so the event runs to the end of the day before
+        end_at = (datetime.fromisoformat(end["date"]) - timedelta(days=1)).strftime("%Y-%m-%dT23:59")
+    else:
+        end_at = None
     desc = (e.get("description") or "").replace("\n", " ").strip()[:200]
     notes = " | ".join(x for x in (e.get("location", ""), desc) if x)
     title = e.get("summary") or "(no title)"
@@ -138,6 +145,7 @@ def _normalize(e: dict) -> dict:
         "gcal_id": e["id"],
         "title": title,
         "due_at": due,
+        "end_at": end_at,
         "all_day": all_day,
         "notes": notes,
         "category": category,
@@ -197,20 +205,25 @@ def create_event(title: str, due_at: str, recurrence: str = "none", category: st
     return ev["id"]
 
 
-def patch_event(event_id: str, title=None, due_at=None, notes=None, category=None) -> None:
+def patch_event(event_id: str, title=None, due_at=None, notes=None, category=None) -> dict | None:
+    """Change an event. `notes` is added to the end of its description, never replacing it: the description
+    may hold meeting links and agendas that guests see too. Returns the updated event (None if unchanged)."""
     body = {}
     if title:
         body["summary"] = title
-    if notes is not None:
-        body["description"] = notes
     if category:
         body["extendedProperties"] = {"private": {CAT_KEY: category}}
+    notes = (notes or "").strip()
     with _api_lock:
+        ev = _events().get(calendarId=config.GCAL_CALENDAR_ID, eventId=event_id).execute() if due_at or notes else {}
         if due_at:
-            ev = _events().get(calendarId=config.GCAL_CALENDAR_ID, eventId=event_id).execute()
             body.update(_times(str(due_at), _duration(ev)))
+        desc = (ev.get("description") or "").rstrip()
+        if notes and notes not in desc:
+            body["description"] = f"{desc}\n\n{notes}" if desc else notes
         if body:
-            _events().patch(calendarId=config.GCAL_CALENDAR_ID, eventId=event_id, body=body).execute()
+            return _events().patch(calendarId=config.GCAL_CALENDAR_ID, eventId=event_id, body=body).execute()
+    return None
 
 
 def delete_event(event_id: str) -> None:

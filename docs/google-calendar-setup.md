@@ -3,9 +3,12 @@
 Two-way sync between the bot and your Google Calendar:
 
 - **Google → bot:** every few minutes the bot reads the next 30 days of events. They appear in your
-  agenda, digest and reminders (marked 📆). Changes and deletions in Google are picked up.
+  agenda, digest and reminders (marked 📆) until they end, so a trip or conference stays listed for
+  all of its days. Changes and deletions in Google are picked up.
 - **Bot → Google:** events you tell the bot about ("dinner with Sam Friday 7pm") are created in
-  Google Calendar. Edits and deletes through the bot go to Google too.
+  Google Calendar. Edits and deletes through the bot go to Google too. Notes you add to an existing
+  event are appended to the end of its Google description (after you confirm, since guests see it);
+  the description already there, such as a meeting link or agenda, is never replaced.
 - Tasks, deadlines and reminders stay in the bot only.
 
 This uses Google's free Calendar API with your **own** Google Cloud project. Nothing is shared with
