@@ -1088,9 +1088,10 @@ class SpecTest(DelegateTest):
         self.assertFalse(runner._is_complete_review('Fine.\n```json\n{"comments": []}\n```'))  # no verdict
         self.assertFalse(runner._is_complete_review(""))
 
-    def _claude_reviews_an_opencode_pr(self, monthly_budget=None):
+    def _claude_reviews_an_opencode_pr(self, monthly_budget=None, other_running=False):
         """A ticket done by OpenCode ($0.03), reviewed by Claude: stopped at $1.02, then $0.20 to write the review.
-        With monthly_budget, that is the monthly budget once the worker has run and before the review starts."""
+        With monthly_budget, that is the monthly budget once the worker has run and before the review starts.
+        With other_running, another ticket's run is going meanwhile (it holds its full budget)."""
         self._reviewers_on(("claude", "opus"))
         os.environ["FAKE_OPENCODE"] = "ok"  # the worker
         os.environ["FAKE_CLAUDE"] = "review_over_budget"  # the reviewer
@@ -1102,6 +1103,9 @@ class SpecTest(DelegateTest):
         if monthly_budget is not None:
             self.addCleanup(setattr, config, "AGENT_MONTHLY_BUDGET_USD", config.AGENT_MONTHLY_BUDGET_USD)
             config.AGENT_MONTHLY_BUDGET_USD = monthly_budget
+            if other_running:
+                other = store.add_run(t["id"], "work going on elsewhere")
+                store.update_run(other["id"], status="running", started_at=store.ts())
             run(runner.review(t["id"], "claude", "opus"))
         return t, calls()
 
@@ -1122,6 +1126,12 @@ class SpecTest(DelegateTest):
         t, (first, wrap_up) = self._claude_reviews_an_opencode_pr(monthly_budget=0.03 + 1.02 + 0.10)
         self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--max-budget-usd") + 1], "0.10")
         self.assertEqual(store.task_runs(t["id"])[-1]["status"], "completed")
+
+    def test_review_wrap_up_leaves_other_running_agents_their_budget(self):
+        # The worker, another run's full budget held back, the review's first session, and $0.10 more.
+        t, (first, wrap_up) = self._claude_reviews_an_opencode_pr(
+            monthly_budget=0.03 + config.AGENT_MAX_BUDGET_USD + 1.02 + 0.10, other_running=True)
+        self.assertEqual(wrap_up["argv"][wrap_up["argv"].index("--max-budget-usd") + 1], "0.10")
 
     def test_review_is_not_wrapped_up_when_the_monthly_budget_is_used_up(self):
         # Enough to start the review, nothing left after its first session.

@@ -1032,7 +1032,11 @@ async def _wrap_up_review(initial_outcome: claude_code.Outcome, backend: str, mo
     have it write the review instead of losing what it found. The extra allowance never goes past what is left of
     the monthly budget. Returns the combined outcome (costs and steps added up); still a budget failure if the
     wrap-up was skipped or didn't produce a review either."""
-    month_left = config.AGENT_MONTHLY_BUDGET_USD - store.month_spend() - initial_outcome.cost_usd  # not recorded yet
+    # What other running agents may still spend is held back for them; this review's own first session is not
+    # recorded yet, so its cost is counted here.
+    held_by_others = sum(store.run_budget(r) for r in store.running_runs() if r["id"] != run["id"])
+    month_left = (config.AGENT_MONTHLY_BUDGET_USD - store.month_spend() - held_by_others
+                  - initial_outcome.cost_usd)
     extra = min(round(max(0.25, config.AGENT_REVIEW_BUDGET_USD * 0.25), 2), int(month_left * 100 + 1e-6) / 100)
     if extra <= 0:
         print(f"[delegate] review run #{run['id']} hit its ${config.AGENT_REVIEW_BUDGET_USD:.2f} budget at "
