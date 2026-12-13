@@ -10,7 +10,7 @@ without touching your real data.
 import asyncio
 import sys
 
-from core import router, scheduler, skills
+from core import agent, router, scheduler, skills
 from core.app import app
 from core.tools import ToolContext
 
