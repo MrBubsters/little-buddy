@@ -245,7 +245,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
 | `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
-| `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run). |
+| `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run and review; runs still going count with their full budget, and so do runs that ended without reporting a cost, e.g. timed out or stopped). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |
 | `AGENT_TIMEOUT_MINUTES` | A run is stopped after this long. |
 | `AGENT_AUTO_RETRIES` | Automatic resumes after a transient error (network, TLS, provider 5xx). Auth, budget and credit problems are never retried. |

@@ -208,10 +208,11 @@ async def tick() -> None:
         if not run:
             return
         task = store.get_task(run["task_id"])
-        spent = store.month_spend()
+        spent = _committed_spend()
         if spent + config.AGENT_MAX_BUDGET_USD > config.AGENT_MONTHLY_BUDGET_USD:
-            msg = (f"Monthly agent budget is used up (${spent:.2f} of ${config.AGENT_MONTHLY_BUDGET_USD:.2f}; a run "
-                   f"may cost up to ${config.AGENT_MAX_BUDGET_USD:.2f}). Raise AGENT_MONTHLY_BUDGET_USD or wait.")
+            msg = (f"Monthly agent budget is used up (${spent:.2f} of ${config.AGENT_MONTHLY_BUDGET_USD:.2f}, "
+                   f"counting what running agents may still spend; a run may cost up to "
+                   f"${config.AGENT_MAX_BUDGET_USD:.2f}). Raise AGENT_MONTHLY_BUDGET_USD or wait.")
             store.update_run(run["id"], status="failed", finished_at=store.ts(), error=msg)
             store.update_task(task["id"], status="failed", summary=msg)
             db.audit("ticket:refused", {"ticket": task["id"]}, msg, ok=False)
@@ -229,6 +230,11 @@ async def tick() -> None:
             await _notify(task, f"🔧 Ticket #{task['id']} is **running** (run #{run['id']}, {task['tier']}: "
                                 f"{task['model']}).", mention=False)
         ACTIVE[task["id"]] = asyncio.create_task(_execute(task, run))
+
+
+def _committed_spend() -> float:
+    """This month's spend plus the budgets of the runs and reviews still going: what a new run must fit beside."""
+    return store.month_spend() + store.month_reserved()
 
 
 async def wait_all() -> None:
@@ -877,10 +883,11 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
         if not asked and store.reviewer_of(r) == who and r["status"] == "completed" \
                 and json.loads(r.get("payload") or "{}").get("head") == head:
             return None
-    spent = store.month_spend()
+    spent = _committed_spend()
     if spent + config.AGENT_REVIEW_BUDGET_USD > config.AGENT_MONTHLY_BUDGET_USD:
         await _notify(t, f"-# Review of ticket #{task_id} by {who} skipped: the monthly agent budget is used up "
-                         f"(${spent:.2f} of ${config.AGENT_MONTHLY_BUDGET_USD:.2f}).", mention=False)
+                         f"(${spent:.2f} of ${config.AGENT_MONTHLY_BUDGET_USD:.2f}, counting running agents).",
+                      mention=False)
         return None
     run = store.add_run(task_id, f"{store.REVIEW_MARK}{who}] {t['pr_url']}")
     store.update_run(run["id"], status="running", started_at=store.ts())  # never "queued": tick() must not pick it up

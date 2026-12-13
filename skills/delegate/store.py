@@ -177,14 +177,22 @@ def _gist(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
 
 
+def _same_ask(a: str, b: str) -> bool:
+    """Two wordings of one objective: most of their meaningful words are shared."""
+    words_a, words_b = (set(_gist(x).split()) - _STOPWORDS for x in (a, b))
+    if not words_a or not words_b:
+        return _gist(a) == _gist(b)
+    return len(words_a & words_b) / len(words_a | words_b) >= 0.5
+
+
 def find_duplicate(repository: str, objective: str, origin_key: str | None = None) -> dict | None:
     """A ticket that is already queued or running for the same request: the same message delivered twice,
-    or the model calling open_ticket twice for one ask."""
+    or the model calling open_ticket twice for one ask. One message may ask for several different tickets."""
     if origin_key:
-        row = _row(db.conn.execute("SELECT * FROM agent_tasks WHERE origin_key=? AND repository=? ORDER BY id DESC",
-                                   (origin_key, repository)))
-        if row:
-            return row
+        for row in db.conn.execute("SELECT * FROM agent_tasks WHERE origin_key=? AND repository=? ORDER BY id DESC",
+                                   (origin_key, repository)):
+            if _same_ask(row["objective"], objective):
+                return dict(row)
     for t in list_tasks(TASK_ACTIVE, 20):
         if t["repository"] == repository and _gist(t["objective"]) == _gist(objective):
             return t
@@ -296,11 +304,30 @@ def running_runs() -> list[dict]:
     return [dict(r) for r in db.conn.execute("SELECT * FROM agent_runs WHERE status='running' ORDER BY id")]
 
 
+def run_budget(run: dict) -> float:
+    """The most one run may cost: a review's cap, or a worker run's."""
+    return config.AGENT_REVIEW_BUDGET_USD if reviewer_of(run) else config.AGENT_MAX_BUDGET_USD
+
+
+_SPENT_NOTHING = ("auth", "limit")  # refused before any work: no cost reported, and none incurred
+
+
 def month_spend() -> float:
-    month = ts()[:7]
-    row = db.conn.execute("SELECT COALESCE(SUM(cost_usd),0) AS c FROM agent_runs WHERE finished_at LIKE ?",
-                          (month + "%",)).fetchone()
-    return float(row["c"] or 0)
+    """What this month's finished runs cost. A run that started but ended without reporting a cost (timed out,
+    stopped, crashed, interrupted by a restart) is charged its full budget, since what it spent is unknown."""
+    rows = db.conn.execute("SELECT * FROM agent_runs WHERE finished_at LIKE ?", (ts()[:7] + "%",))
+    total = 0.0
+    for r in map(dict, rows):
+        if r["cost_usd"]:
+            total += r["cost_usd"]
+        elif r["started_at"] and r["status"] != "completed" and r["error"] not in _SPENT_NOTHING:
+            total += run_budget(r)
+    return total
+
+
+def month_reserved() -> float:
+    """The budgets of the runs and reviews still running: they may spend that much before they finish."""
+    return sum(run_budget(r) for r in running_runs())
 
 
 def pr_url(text: str | None) -> str | None:
