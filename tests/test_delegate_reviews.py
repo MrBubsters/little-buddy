@@ -1,4 +1,5 @@
-"""Delegate skill tests: re-reviews (a reviewer's later look at a PR) and blocking / minor findings.
+"""Delegate skill tests: re-reviews (a reviewer's later look at a PR), blocking / minor findings, and the
+review budget that grows with the PR.
 
     .venv/bin/python -m unittest tests.test_delegate_reviews
 """
@@ -6,13 +7,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_delegate as base  # noqa: E402 - sets up the database, fake workers and settings
 
 run, drain, oc_calls = base.run, base.drain, base.oc_calls
-runner, store = base.runner, base.store
+runner, store, config = base.runner, base.store, base.config
 REVIEWER = ("opencode", "openai/gpt-6")
 
 
@@ -38,7 +40,7 @@ class ReviewTestCase(base.SpecTest):
 # The tests below come from SpecTest too; only the ones defined here should run in this module.
 def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
-    for case in (ReReviewTest, SeverityTest):
+    for case in (ReReviewTest, SeverityTest, ReviewBudgetTest):
         for name in loader.getTestCaseNames(case):
             if name in vars(case):
                 suite.addTest(case(name))
@@ -156,6 +158,101 @@ class SeverityTest(ReviewTestCase):
         prompt = store.task_runs(t["id"])[-1]["prompt"]
         self.assertIn("Findings marked blocking come first", prompt)
         self.assertIn("**Blocking:** Water is walkable.", prompt)
+
+
+
+class ReviewBudgetTest(ReviewTestCase):
+    def budget_settings(self, base_usd: float = 1.0, per_1k_lines_usd: float = 2.0, max_usd: float = 8.0) -> None:
+        names = ("AGENT_REVIEW_BUDGET_USD", "AGENT_REVIEW_BUDGET_PER_1K_LINES_USD", "AGENT_REVIEW_BUDGET_MAX_USD")
+        for name, value in zip(names, (base_usd, per_1k_lines_usd, max_usd)):
+            self.addCleanup(setattr, config, name, getattr(config, name))
+            setattr(config, name, value)
+
+    def pr_of_size(self, lines: int, files: int) -> None:
+        async def fake_size(repo, base_branch, head):
+            return lines, files
+        real, runner._diff_size = runner._diff_size, fake_size
+        self.addCleanup(setattr, runner, "_diff_size", real)
+
+    def test_budget_grows_with_the_changed_lines_up_to_the_maximum(self):
+        self.budget_settings()
+        self.assertEqual(runner.review_budget(0), 1.0)
+        self.assertEqual(runner.review_budget(200), 1.4)
+        self.assertEqual(runner.review_budget(1569), 4.14)
+        self.assertEqual(runner.review_budget(6028), 8.0)
+
+    def test_budget_is_the_base_when_the_size_is_unknown_or_scaling_is_off(self):
+        self.budget_settings()
+        self.assertEqual(runner.review_budget(None), 1.0)
+        self.budget_settings(per_1k_lines_usd=0)
+        self.assertEqual(runner.review_budget(6028), 1.0)
+
+    def test_maximum_below_the_base_never_lowers_the_budget(self):
+        self.budget_settings(base_usd=3.0, max_usd=2.0)
+        self.assertEqual(runner.review_budget(5000), 3.0)
+
+    def test_diff_size_counts_added_and_removed_lines_against_the_base(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            with open(os.path.join(repo, "a.txt"), "w") as f:
+                f.write("one\ntwo\nthree\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "base")
+            git(repo, "switch", "-q", "-c", "change")
+            with open(os.path.join(repo, "a.txt"), "w") as f:
+                f.write("one\n2\nthree\n")  # one line removed, one added
+            with open(os.path.join(repo, "b.txt"), "w") as f:
+                f.write("new\nfile\n")
+            with open(os.path.join(repo, "image.bin"), "wb") as f:
+                f.write(bytes(range(256)))  # binary: a file, no lines
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "change")
+            head = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(run(runner._diff_size(repo, "main", head)), (4, 3))
+            self.assertIsNone(run(runner._diff_size(repo, "no-such-branch", head)))
+
+    def test_review_of_a_big_pr_runs_with_the_bigger_budget(self):
+        self.budget_settings()
+        self.pr_of_size(1500, 17)
+        budgets = []
+        real_run = runner.BACKENDS["opencode"].run
+
+        async def recording_run(*args, **kwargs):
+            budgets.append(kwargs["budget_usd"])
+            return await real_run(*args, **kwargs)
+        runner.BACKENDS["opencode"].run = recording_run
+        self.addCleanup(setattr, runner.BACKENDS["opencode"], "run", real_run)
+        t = self.reviewed_ticket()
+        self.assertEqual(budgets, [4.0])
+        review = store.task_runs(t["id"])[-1]
+        payload = json.loads(review["payload"])
+        self.assertEqual((payload["budget_usd"], payload["changed_lines"]), (4.0, 1500))
+        (call,) = oc_calls()
+        self.assertIn("This PR changes 1500 lines in 17 file(s)", call["prompt"])
+        self.assertIn("of $4.00", self.posts[-1]["text"])
+
+    def test_running_review_holds_back_its_own_budget(self):
+        self.budget_settings()
+        t = self.reviewed_ticket()
+        review = store.add_run(t["id"], f"{store.REVIEW_MARK}opencode:openai/gpt-6] {t['pr_url']}")
+        store.update_run(review["id"], status="running", started_at=store.ts(),
+                         payload=json.dumps({"budget_usd": 4.0}))
+        self.assertEqual(store.run_budget(store.get_run(review["id"])), 4.0)
+        self.assertEqual(store.month_reserved(), 4.0)
+        store.update_run(review["id"], payload=None)  # a review from before budgets were recorded
+        self.assertEqual(store.run_budget(store.get_run(review["id"])), 1.0)
+
+    def test_review_is_skipped_when_its_bigger_budget_does_not_fit_the_month(self):
+        self.budget_settings()
+        t = self.reviewed_ticket()
+        git(t["worktree"], "commit", "-q", "--allow-empty", "-m", "fix: mark water blocked")
+        self.pr_of_size(3000, 40)  # $7: more than is left of the month, though the $1 base would fit
+        self.addCleanup(setattr, config, "AGENT_MONTHLY_BUDGET_USD", config.AGENT_MONTHLY_BUDGET_USD)
+        config.AGENT_MONTHLY_BUDGET_USD = store.month_spend() + 2.0
+        calls_before = len(oc_calls())
+        self.assertIsNone(self.review_again(t))
+        self.assertIn("may cost up to $7.00", self.sent[-1])
+        self.assertEqual(len(oc_calls()), calls_before)
 
 
 if __name__ == "__main__":

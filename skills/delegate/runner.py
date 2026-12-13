@@ -85,7 +85,7 @@ Every finding is one of two kinds. BLOCKING: the change doesn't do what was aske
 problem or a loss of data that someone using it as intended would run into, or it breaks a rule the repository \
 enforces. MINOR: anything else worth saying, such as an unlikely edge case, extra hardening or a test that would \
 be good to have. Finding nothing blocking is a normal result: don't raise the bar for the author with each look. \
-Report everything you find now, in this one review, so that a later look has nothing left to add.{again}
+Report everything you find now, in this one review, so that a later look has nothing left to add.{size}{again}
 Your final message IS the review. {owner}'s assistant posts it on the PR as a GitHub review, with each finding about \
 specific code as a comment on that line. It has two parts:
 1. The summary, GitHub markdown, under 3000 characters. Its first line is exactly `Verdict: approve` or \
@@ -117,6 +117,11 @@ _SINCE_DIFF = "Review what has changed since then: `git diff {previous}..HEAD`."
 _SINCE_UNCHANGED = "The PR has not changed since then, so there is nothing new to review: go on to step 3."
 _SINCE_REWRITTEN = ("The branch was rebased or rewritten since then, so there is no diff from that commit: use your "
                     "earlier review to tell which parts of the change you have already covered.")
+
+# Added to REVIEW_PROMPT when the PR's size is known: a big PR gets a bigger budget, and is expected to be read whole.
+REVIEW_SIZE = """
+This PR changes {lines} lines in {files} file(s), and your budget for the review was sized for that: go through \
+every changed file before you write, rather than stopping at the first few problems."""
 
 REVIEW_PREPARED = """
 Before you started, {owner}'s assistant prepared this checkout and ran these commands in it, at this commit:
@@ -1058,6 +1063,29 @@ async def _commentable_lines(checkout: str, base: str) -> dict[str, set[int]] | 
     return None
 
 
+async def _diff_size(repo: str, base: str, head: str) -> tuple[int, int] | None:
+    """(lines added plus removed, files changed) by a PR's head against its base, or None when the diff can't be
+    worked out. A binary file counts as a file with no lines."""
+    for ref in (f"origin/{base}", base):
+        if await _git_ok(repo, "rev-parse", "--verify", "--quiet", ref):
+            try:
+                numstat = await _git(repo, "diff", "--numstat", "--no-ext-diff", f"{ref}...{head}")
+            except RuntimeError:
+                return None
+            rows = [row.split("\t") for row in numstat.splitlines() if row.count("\t") >= 2]
+            return sum(int(n) for row in rows for n in row[:2] if n.isdigit()), len(rows)
+    return None
+
+
+def review_budget(changed_lines: int | None) -> float:
+    """The spend cap of one review of a PR that adds and removes this many lines: the base cap, plus
+    AGENT_REVIEW_BUDGET_PER_1K_LINES_USD per 1,000 lines, up to AGENT_REVIEW_BUDGET_MAX_USD. The base cap alone
+    when the size isn't known."""
+    base = config.AGENT_REVIEW_BUDGET_USD
+    extra = max(0.0, config.AGENT_REVIEW_BUDGET_PER_1K_LINES_USD) * (changed_lines or 0) / 1000
+    return round(min(base + extra, max(base, config.AGENT_REVIEW_BUDGET_MAX_USD)), 2)
+
+
 async def pr_info(url: str) -> dict | None:
     """Title, description, author and base branch of a PR, for reviewing one no ticket opened."""
     out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "title,body,author,baseRefName,headRefOid,isCrossRepository")
@@ -1107,14 +1135,18 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
         if not asked and store.reviewer_of(r) == who and r["status"] == "completed" \
                 and json.loads(r.get("payload") or "{}").get("head") == head:
             return None
+    size = await _diff_size(repo, base, head)
+    budget = review_budget(size[0] if size else None)
     spent = _committed_spend()
-    if spent + config.AGENT_REVIEW_BUDGET_USD > config.AGENT_MONTHLY_BUDGET_USD:
-        await _notify(t, f"-# Review of ticket #{task_id} by {who} skipped: the monthly agent budget is used up "
-                         f"(${spent:.2f} of ${config.AGENT_MONTHLY_BUDGET_USD:.2f}, counting running agents).",
+    if spent + budget > config.AGENT_MONTHLY_BUDGET_USD:
+        await _notify(t, f"-# Review of ticket #{task_id} by {who} skipped: it may cost up to ${budget:.2f}, and the "
+                         f"monthly agent budget doesn't have that left (${spent:.2f} of "
+                         f"${config.AGENT_MONTHLY_BUDGET_USD:.2f} used, counting running agents).",
                       mention=False)
         return None
     run = store.add_run(task_id, f"{store.REVIEW_MARK}{who}] {t['pr_url']}")
-    store.update_run(run["id"], status="running", started_at=store.ts())  # never "queued": tick() must not pick it up
+    # Never "queued": tick() must not pick it up. Its cap is recorded now, so it is held back while the review runs.
+    store.update_run(run["id"], status="running", started_at=store.ts(), payload=json.dumps({"budget_usd": budget}))
     checkout = os.path.join(config.AGENT_WORKTREES, f"review-{task_id}-{run['id']}")
     db.audit("ticket:review", {"ticket": task_id, "run": run["id"], "reviewer": who, "head": head})
     if standalone:
@@ -1134,10 +1166,11 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
         system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
                                       head=head[:12], base=base, objective=objective,
                                       prepared=review_prepared_note(checks),
+                                      size=REVIEW_SIZE.format(lines=size[0], files=size[1]) if size else "",
                                       again=await _review_again(checkout, earlier))
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
-            budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
+            budget_usd=budget, system_prompt=system, key=-run["id"],
             timeout_s=config.AGENT_TIMEOUT_MINUTES * 60, log_dir=artifacts_dir(t, run), read_only=True)
     except Exception as e:  # noqa: BLE001 - a broken review is reported, never raised into the bot
         o = claude_code.Outcome(text=f"{e.__class__.__name__}: {e}", error_kind="error")
@@ -1148,7 +1181,8 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     verdict = verdict_of(summary) if o.ok else None
     blocking, minor = count_findings(summary, comments) if o.ok else (0, 0)
     payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False, "inline": 0,
-               "comments": len(comments), "blocking": blocking, "minor": minor,
+               "comments": len(comments), "blocking": blocking, "minor": minor, "budget_usd": budget,
+               "changed_lines": size[0] if size else None,
                "checks": [{"command": c["command"], "kind": c["kind"], "passed": c["passed"]} for c in checks]}
     if earlier:
         payload["previous_head"] = earlier["head"]
@@ -1224,10 +1258,11 @@ def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payloa
     if payload.get("post_error"):
         lead = "Not all of it went on the code" if payload.get("posted") else "Couldn't post it on the PR"
         lines.append(f"-# {lead}: {payload['post_error'][:150]}")
+    cost = f"${o.cost_usd:.2f}" + (f" of ${payload['budget_usd']:.2f}" if payload.get("budget_usd") else "")
     if store.is_review(t):
-        lines.append(f"-# ${o.cost_usd:.2f} · say \"review it again\" here after the PR changes")
+        lines.append(f"-# {cost} · say \"review it again\" here after the PR changes")
     else:
-        lines.append(f"-# ${o.cost_usd:.2f} · say \"address the review\" here (or `!continue {t['id']} …`) to have "
+        lines.append(f"-# {cost} · say \"address the review\" here (or `!continue {t['id']} …`) to have "
                      f"{t['model']} act on it")
     return "\n".join(lines)
 

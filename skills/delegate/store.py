@@ -4,6 +4,7 @@
           awaiting_review <-> pr_closed (closed without merging), -> merged (follows the PR on GitHub)
     run:  queued -> running -> completed | failed | cancelled
 """
+import json
 import re
 from datetime import datetime
 
@@ -307,8 +308,14 @@ def running_runs() -> list[dict]:
 
 
 def run_budget(run: dict) -> float:
-    """The most one run may cost: a review's cap, or a worker run's."""
-    return config.AGENT_REVIEW_BUDGET_USD if reviewer_of(run) else config.AGENT_MAX_BUDGET_USD
+    """The most one run may cost: a worker run's cap, or the cap a review was given for its PR's size (recorded
+    in its payload when it starts; reviews from before that have the base cap)."""
+    if not reviewer_of(run):
+        return config.AGENT_MAX_BUDGET_USD
+    try:
+        return float(json.loads(run.get("payload") or "{}")["budget_usd"])
+    except (ValueError, TypeError, KeyError):
+        return config.AGENT_REVIEW_BUDGET_USD
 
 
 # Errors of runs cut off mid-way: their row may not show the work done (a stopped run's counts are lost).

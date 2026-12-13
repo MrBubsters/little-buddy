@@ -189,8 +189,17 @@ summary instead. If GitHub refuses the review, it is posted as one ordinary PR c
 Reviews are always plain comments, never an approval or a change request: GitHub doesn't let you approve your own PR.
 
 A model never reviews a PR it wrote, and a reviewer doesn't review the same commit twice. Reviews are recorded as
-runs of the ticket (`!ticket <n>`): their cost counts toward the ticket and the monthly budget, capped per review
-by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX_CONCURRENT` slot.
+runs of the ticket (`!ticket <n>`): their cost counts toward the ticket and the monthly budget. They run alongside
+the queue, not in an `AGENT_MAX_CONCURRENT` slot.
+
+**A review's spend cap grows with the PR**, so that one look at a big PR can cover all of it instead of a
+different part each time. The cap is `AGENT_REVIEW_BUDGET_USD` (default $1), plus
+`AGENT_REVIEW_BUDGET_PER_1K_LINES_USD` (default $2) for every 1,000 lines the PR adds or removes against its base
+branch, up to `AGENT_REVIEW_BUDGET_MAX_USD` (default $8): a 200-line PR gets $1.40, 1,500 lines $4, and 3,500 lines
+or more $8. A re-review gets the same cap as a first review. The reviewer is told how big the PR is and to go
+through every changed file. It is a cap, not a target: the summary in the thread shows what the review cost next
+to it (`$0.62 of $4.00`). While a review runs, its whole cap is held back from the monthly budget, and a review
+whose cap no longer fits there is skipped. Set `AGENT_REVIEW_BUDGET_PER_1K_LINES_USD=0` for the same cap on every PR.
 
 To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
 worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit
@@ -202,7 +211,7 @@ to check which of those findings are still open, review what changed since that 
 and raise something new in code it has already reviewed only if it is blocking. Without this, every look would
 start from nothing, cover a different part of a large PR and come back with a new list. The thread says
 "re-review", and how many findings are blocking and minor. A first review of a very large PR can still miss
-things: `AGENT_REVIEW_BUDGET_USD` limits how much of it one review can read.
+things: past `AGENT_REVIEW_BUDGET_MAX_USD` the cap stops growing with the PR.
 
 ### Reviewing any PR on request
 
@@ -277,7 +286,8 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `CLAUDE_PATH` | The CLI binary. Default: `~/.local/bin/claude` if present. |
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
-| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
+| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap of a review of the smallest PR (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
+| `AGENT_REVIEW_BUDGET_PER_1K_LINES_USD` / `AGENT_REVIEW_BUDGET_MAX_USD` | Added to a review's cap per 1,000 lines the PR adds or removes (default 2; 0 = flat) / the most one review may cost (default 8). |
 | `AGENT_REVIEW_SETUP` | Install dependencies and run the repository's checks in a review's checkout before the reviewer starts (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run and review; runs still going count with their full budget, and so do runs that ended without reporting a cost after doing some work or being cut off, e.g. timed out or stopped). |
