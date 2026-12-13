@@ -101,8 +101,9 @@ def branch_name(t: dict) -> str:
 
 
 def pr_header(t: dict) -> str:
-    """The block every ticket PR body starts with, so a PR can always be traced to its ticket."""
-    return (f"## little-buddy ticket #{t['id']} · {t['repository']} · {t['tier']} ({t['model']})\n"
+    """The block every ticket PR body starts with, so a PR can always be traced to its ticket. The number has no
+    "#": on GitHub that would link to the repository's issue or PR of the same number."""
+    return (f"## little-buddy ticket {t['id']} · {t['repository']} · {t['tier']} ({t['model']})\n"
             f"> {' '.join(t['objective'].split())}\n\n"
             f"_Opened by little-buddy. Follow up on Discord with `!continue {t['id']} <message>`._")
 

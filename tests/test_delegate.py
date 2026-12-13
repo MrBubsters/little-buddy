@@ -194,7 +194,7 @@ class DelegateTest(unittest.TestCase):
         self.assertNotIn("--resume", call["argv"])
         self.assertIn("Bash(gh pr merge*)", call["argv"])
         system = call["argv"][call["argv"].index("--append-system-prompt") + 1]
-        self.assertIn(f"## little-buddy ticket #{t['id']} · demo · standard (sonnet)", system)
+        self.assertIn(f"## little-buddy ticket {t['id']} · demo · standard (sonnet)", system)
         self.assertIn("`<type>(<scope>): <summary>`, 72 characters or fewer", system)
         self.assertEqual(self.pr_bodies, [(t["id"], "https://github.com/MrBubsters/demo/pull/7")])
         system_prompt = call["argv"][call["argv"].index("--append-system-prompt") + 1]
@@ -241,9 +241,12 @@ class DelegateTest(unittest.TestCase):
         t = {"id": 11, "repository": "little-buddy", "tier": "cheap", "model": "openai/gpt-6-luna",
              "objective": "Escalate   unrelated bugs\nto issues."}
         header = store.pr_header(t)
-        self.assertTrue(header.startswith("## little-buddy ticket #11 · little-buddy · cheap (openai/gpt-6-luna)"))
+        self.assertTrue(header.startswith("## little-buddy ticket 11 · little-buddy · cheap (openai/gpt-6-luna)"))
         self.assertIn("> Escalate unrelated bugs to issues.", header)
         self.assertIsNone(runner.merged_pr_body(t, header + "\n\n## Summary\nx"))
+        # A header from before the "#" was dropped still counts; another ticket's doesn't.
+        self.assertIsNone(runner.merged_pr_body(t, "## little-buddy ticket #11 · little-buddy\n\n## Summary\nx"))
+        self.assertIsNotNone(runner.merged_pr_body(t, "## little-buddy ticket 110 · little-buddy\n\n## Summary\nx"))
         merged = runner.merged_pr_body(t, "## Summary\nAgent wrote this.")
         self.assertTrue(merged.startswith(header))
         self.assertTrue(merged.endswith("---\n\n## Summary\nAgent wrote this."))
@@ -712,7 +715,7 @@ class SpecTest(DelegateTest):
             runner._gh = real
         args = edits[0]
         self.assertEqual(args[args.index("--title") + 1], "polish: remove emojis from the README")
-        self.assertTrue(args[args.index("--body") + 1].startswith("## little-buddy ticket #"))
+        self.assertTrue(args[args.index("--body") + 1].startswith("## little-buddy ticket "))
         # Not a polish: the agent's own type stands.
         run(REGISTRY.run("open_ticket", {"objective": OBJECTIVE, "repository": "demo"},
                          ToolContext(extra={"user_text": "have an agent fix the pathfinding near water in demo"})))
@@ -948,7 +951,10 @@ class SpecTest(DelegateTest):
         self.assertAlmostEqual(store.get_task(t["id"])["cost_usd"], 0.42 + 0.04)
         ((url, body),) = self.comments
         self.assertEqual(url, t["pr_url"])
-        self.assertIn("Review by opencode:openai/gpt-6", body)
+        self.assertTrue(body.startswith("Verdict: changes requested"))  # no heading: the footer says who and why
+        self.assertNotIn("Review by", body)
+        self.assertIn(f"Second opinion by opencode:openai/gpt-6 for little-buddy ticket {t['id']},", body)
+        self.assertNotIn("#", body.split("<sub>")[1].split("On Discord")[0])  # GitHub would link "#35" to an issue or PR
         self.assertIn("nav.py:12", body)
         last = self.posts[-1]
         self.assertIn("requests changes", last["text"])

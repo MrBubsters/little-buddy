@@ -1160,15 +1160,14 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
     is posted as a plain PR comment instead. Returns (posted, comments placed on the code, problem)."""
     on_code = [c for c in comments if lines is None or c["line"] in lines.get(c["path"], ())][:MAX_INLINE]
     elsewhere = [c for c in comments if c not in on_code]
-    footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket #{task['id']}, at {head[:12]}."
+    footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket {task['id']}, at {head[:12]}."
               + ("" if store.is_review(task) else " On Discord, say \"address the review\" in the ticket's thread to "
                  "have the worker act on it.") + "</sub>")
-    title = f"### 🔍 Review by {who}\n\n"
     m = _PR_PARTS.match(task.get("pr_url") or "")
     note = ""
     if on_code and m:
-        body = title + render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
-                                                                 "changed lines):") + footer
+        body = render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
+                                                         "changed lines):") + footer
         data = {"commit_id": head, "event": "COMMENT", "body": body[:60000],
                 "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
                              for c in on_code]}
@@ -1182,7 +1181,7 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
         if ok:
             return True, len(on_code), ""
         note = f"GitHub refused the comments on the code ({out[-200:] or 'no details'}); posted as one comment"
-    ok, out = await post_review_comment(task, title + render_review(summary, comments) + footer)
+    ok, out = await post_review_comment(task, render_review(summary, comments) + footer)
     return ok, 0, note if ok else (out or note)
 
 
@@ -1365,7 +1364,7 @@ async def _gh(cwd: str, *args: str, timeout: float = 30) -> str | None:
 def merged_pr_body(task: dict, body: str | None) -> str | None:
     """The body with the ticket header in front, or None when it's already there."""
     body = body or ""
-    if f"little-buddy ticket #{task['id']}" in body:
+    if re.search(rf"little-buddy ticket #?{task['id']}\b", body):  # headers written before the "#" was dropped too
         return None
     return store.pr_header(task) + ("\n\n---\n\n" + body.strip() if body.strip() else "")
 
