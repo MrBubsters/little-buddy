@@ -948,7 +948,9 @@ class SpecTest(DelegateTest):
         self.assertAlmostEqual(store.get_task(t["id"])["cost_usd"], 0.42 + 0.04)
         ((url, body),) = self.comments
         self.assertEqual(url, t["pr_url"])
-        self.assertIn("Review by opencode:openai/gpt-6", body)
+        self.assertTrue(body.startswith("Verdict: changes requested"))  # no heading: the footer says who and why
+        self.assertNotIn("Review by", body)
+        self.assertIn(f"Second opinion by opencode:openai/gpt-6 for little-buddy ticket #{t['id']}", body)
         self.assertIn("nav.py:12", body)
         last = self.posts[-1]
         self.assertIn("requests changes", last["text"])

@@ -1163,12 +1163,11 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
     footer = (f"\n\n<sub>Second opinion by {who} for little-buddy ticket #{task['id']}, at {head[:12]}."
               + ("" if store.is_review(task) else " On Discord, say \"address the review\" in the ticket's thread to "
                  "have the worker act on it.") + "</sub>")
-    title = f"### 🔍 Review by {who}\n\n"
     m = _PR_PARTS.match(task.get("pr_url") or "")
     note = ""
     if on_code and m:
-        body = title + render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
-                                                                 "changed lines):") + footer
+        body = render_review(summary, elsewhere).replace("**On the code:**", "**Also noted** (outside the "
+                                                         "changed lines):") + footer
         data = {"commit_id": head, "event": "COMMENT", "body": body[:60000],
                 "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
                              for c in on_code]}
@@ -1182,7 +1181,7 @@ async def post_review(task: dict, who: str, head: str, summary: str, comments: l
         if ok:
             return True, len(on_code), ""
         note = f"GitHub refused the comments on the code ({out[-200:] or 'no details'}); posted as one comment"
-    ok, out = await post_review_comment(task, title + render_review(summary, comments) + footer)
+    ok, out = await post_review_comment(task, render_review(summary, comments) + footer)
     return ok, 0, note if ok else (out or note)
 
 
