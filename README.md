@@ -27,7 +27,7 @@ model or context window is a configuration change away.
 - **Daily work check-in:** asks what you got done and keeps asking until you answer.
 - **Google Calendar sync (optional):** two-way, with your own free Google API credentials.
 - **Web search (optional, off by default):** looks things up and reads pages.
-- **Coding delegation (optional):** "fix the pathfinding in the Minecraft bot and open a PR" hands the job to a coding agent ([Claude Code](https://code.claude.com) on your subscription, or any model through [OpenCode](https://opencode.ai)) working in its own git worktree, with tiers, budgets and an allowlist of repositories. See [docs/delegation.md](docs/delegation.md).
+- **Coding delegation (optional):** "fix the pathfinding in the Minecraft bot and open a PR" hands the job to a coding agent ([Claude Code](https://code.claude.com) on your subscription, or any model through [OpenCode](https://opencode.ai)) working in its own git worktree, with tiers, budgets and an allowlist of repositories. Other models (GPT, Gemini, Claude, ...) can review each PR before you merge it. See [docs/delegation.md](docs/delegation.md).
 - **Remote CLI (optional):** `buddyctl.py` talks to the bot from another computer over a token-protected HTTP API.
 - **Skills:** drop a Python file in `skills/` to add tools, commands, live context or scheduled behaviour. See [docs/writing-skills.md](docs/writing-skills.md).
 - **Cross-platform:** Windows, Linux (including headless servers, as a service) and macOS. A GPU is recommended, but CPU works.

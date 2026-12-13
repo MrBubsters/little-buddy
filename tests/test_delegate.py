@@ -811,6 +811,95 @@ for _name in dir(DelegateTest):  # SpecTest borrows the fixtures, not the tests
     if _name.startswith("test_") and _name not in SpecTest.__dict__:
         setattr(SpecTest, _name, None)
 
+    # ---------- second-opinion reviews: another model reviews a ticket's PR, read-only ----------
+    def _reviewers_on(self, *reviewers):
+        self.comments = []
+
+        async def fake_gh_run(cwd, *args, timeout=30):
+            self.gh.append(args)
+            if args[:2] == ("pr", "comment"):
+                with open(args[args.index("--body-file") + 1], encoding="utf-8") as f:
+                    self.comments.append((args[2], f.read()))
+            return True, "ok"
+        runner._gh_run = fake_gh_run
+        os.environ["FAKE_OPENCODE"] = "review"
+        config.AGENT_REVIEWERS = list(reviewers or [("opencode", "openai/gpt-6")])
+        self.addCleanup(setattr, config, "AGENT_REVIEWERS", [])
+
+    def test_reviewers_setting_takes_tiers_and_backend_models(self):
+        self.assertEqual(config._reviewers("cheap, opencode:google/gemini-3-pro,claude:opus,cheap,bogus,x:y"),
+                         [("opencode", "openai/gpt-6-luna"), ("opencode", "google/gemini-3-pro"), ("claude", "opus")])
+        self.assertEqual(config._reviewers(""), [])
+
+    def test_claude_pr_is_reviewed_read_only_by_another_model(self):
+        self._reviewers_on()
+        t = self.delegate()
+        run(drain())
+        t = store.get_task(t["id"])
+        self.assertEqual(t["status"], "awaiting_review")
+        (call,) = oc_calls()
+        self.assertEqual(call["argv"][call["argv"].index("--model") + 1], "openai/gpt-6")
+        self.assertIn("review-", call["cwd"])  # its own throwaway checkout, not the worker's worktree
+        self.assertNotEqual(os.path.realpath(call["cwd"]), os.path.realpath(t["worktree"]))
+        self.assertFalse(os.path.exists(call["cwd"]))
+        self.assertIn("second opinion", call["prompt"])
+        self.assertIn(t["pr_url"], call["prompt"])
+        self.assertIn("do NOT edit", call["prompt"])
+        review = store.task_runs(t["id"])[-1]
+        self.assertEqual((store.reviewer_of(review), review["status"]), ("opencode:openai/gpt-6", "completed"))
+        self.assertEqual(json.loads(review["payload"])["verdict"], "changes")
+        self.assertAlmostEqual(store.get_task(t["id"])["cost_usd"], 0.42 + 0.04)
+        ((url, body),) = self.comments
+        self.assertEqual(url, t["pr_url"])
+        self.assertIn("Review by opencode:openai/gpt-6", body)
+        self.assertIn("nav.py:12", body)
+        last = self.posts[-1]
+        self.assertIn("requests changes", last["text"])
+        self.assertFalse(last["mention"])
+        self.assertEqual(last["thread"], t["thread_id"])
+        self.assertEqual(last["actions"][0]["tool"], "address_review")
+        # The same commit isn't reviewed twice.
+        self.assertIsNone(run(runner.review(t["id"], "opencode", "openai/gpt-6")))
+        self.assertEqual(len(oc_calls()), 1)
+
+    def test_address_the_review_sends_it_to_the_worker(self):
+        self._reviewers_on()
+        t = self.delegate()
+        run(drain())
+        out = run(delegate.thread_message(t["thread_id"], "address the review", ToolContext()))
+        self.assertIn("Queued follow-up", out)
+        prompt = store.task_runs(t["id"])[-1]["prompt"]
+        self.assertIn("second-opinion review", prompt)
+        self.assertIn("nav.py:12", prompt)
+        self.assertIn("Review by opencode:openai/gpt-6", prompt)
+        self.assertEqual(store.latest_reviews(t["id"]), [])  # a worker run came after it
+        self.assertIn("no review", runner.address_review(t["id"]))
+
+    def test_a_model_does_not_review_its_own_pr(self):
+        self._reviewers_on(("opencode", "openai/gpt-6-luna"))
+        os.environ["FAKE_OPENCODE"] = "ok"
+        t = self.delegate(worker="cheap")
+        run(drain())
+        self.assertEqual(len(oc_calls()), 1)  # the worker only
+        self.assertFalse(any(store.reviewer_of(r) for r in store.task_runs(t["id"])))
+
+    def test_no_review_when_off_or_for_a_question(self):
+        self.delegate()
+        run(drain())
+        self.assertEqual(oc_calls(), [])
+        self._reviewers_on()
+        said = "check whether the demo docs mention water and report back"
+        run(REGISTRY.run("open_ticket", {"objective": "Check whether the demo docs mention water and report back.",
+                                         "repository": "demo"}, ToolContext(extra={"user_text": said})))
+        self.assertEqual(store.list_tasks()[0]["mode"], "report")
+        run(drain())
+        self.assertEqual(oc_calls(), [])
+
+    def test_verdict_line(self):
+        self.assertEqual(runner.verdict_of("Verdict: approve\nLooks right."), "approve")
+        self.assertEqual(runner.verdict_of("**Verdict:** changes requested"), "changes")
+        self.assertIsNone(runner.verdict_of("Some thoughts."))
+
 
 def oc_calls() -> list[dict]:
     if not os.path.exists(_oc_log):

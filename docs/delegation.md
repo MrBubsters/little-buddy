@@ -135,6 +135,35 @@ python3 buddyctl.py continue 3 "Also handle lava"
 model and queues the ticket directly. Results are still announced on Discord. The API is plain HTTP with a
 bearer token: keep it on your LAN or behind an SSH tunnel.
 
+## Second-opinion reviews
+
+Another model can review every ticket PR before you merge it, for example GPT or Gemini checking what Claude
+Code wrote. List the reviewers in `.env`:
+
+```
+AGENT_REVIEWERS=opencode:openai/gpt-6,opencode:google/gemini-3-pro
+```
+
+Each entry is a tier name from `AGENT_TIERS` or `backend:model`. With the `opencode` backend any provider OpenCode
+supports works (`openai/…`, `anthropic/…`, `google/…`, `openrouter/…`, a local Ollama model); put the provider's
+key in `.env` as for worker tiers. `claude:opus` works too, for PRs that an OpenCode tier wrote.
+
+When a run opens or updates a PR, each reviewer in turn:
+- gets a throwaway, detached checkout of the PR's head commit (never the worker's worktree) and runs read-only:
+  Claude Code refuses editing and PR tools, and for OpenCode it rests on the instructions; the checkout is
+  deleted afterwards;
+- reads the diff and surrounding code, may run the tests, and answers with `Verdict: approve` or
+  `Verdict: changes requested` and its findings;
+- has its review posted as a comment on the PR (`AGENT_REVIEW_COMMENT`, as your `gh` user) and in the ticket's thread.
+
+A model never reviews a PR it wrote, and a reviewer doesn't review the same commit twice. Reviews are recorded as
+runs of the ticket (`!ticket <n>`): their cost counts toward the ticket and the monthly budget, capped per review
+by `AGENT_REVIEW_BUDGET_USD`. They run alongside the queue, not in an `AGENT_MAX_CONCURRENT` slot.
+
+To act on a review, press **Address review** under it or say "address the review" in the ticket's thread: the
+worker resumes on the same branch with the review's text, fixes what it agrees with and pushes, and the new commit
+is reviewed again. For any finding it disagrees with, it explains why instead of changing the code.
+
 ## Questions vs. changes
 
 A ticket is one of two kinds, decided by what you asked:
@@ -186,6 +215,8 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `AGENT_NEW_PROJECTS` | Folder where tickets without a repository start a new local git project. Empty = such tickets are refused. |
 | `CLAUDE_PATH` | The CLI binary. Default: `~/.local/bin/claude` if present. |
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
+| `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
+| `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / also post the review on the PR (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |

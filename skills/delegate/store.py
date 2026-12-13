@@ -227,6 +227,26 @@ def add_run(task_id: int, prompt: str) -> dict:
     return get_run(cur.lastrowid)
 
 
+REVIEW_MARK = "[review by "  # prompt of a second-opinion review run: "[review by opencode:openai/gpt-6] <pr url>"
+
+
+def reviewer_of(run: dict) -> str | None:
+    """'opencode:openai/gpt-6' for a review run, None for a worker run."""
+    prompt = run.get("prompt") or ""
+    return prompt[len(REVIEW_MARK):].split("]", 1)[0] if prompt.startswith(REVIEW_MARK) else None
+
+
+def latest_reviews(task_id: int) -> list[dict]:
+    """The finished reviews since the worker's last run, oldest first: what "address the review" acts on."""
+    out = []
+    for r in reversed(task_runs(task_id)):
+        if not reviewer_of(r):
+            break
+        if r["status"] == "completed" and (r["result"] or "").strip():
+            out.append(r)
+    return out[::-1]
+
+
 def get_run(run_id: int) -> dict | None:
     return _row(db.conn.execute("SELECT * FROM agent_runs WHERE id=?", (run_id,)))
 
