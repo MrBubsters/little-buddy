@@ -8,7 +8,7 @@ Jobs are stored in the database, so they survive restarts. A job's action is eit
              If it decides there's nothing worth saying it answers SKIP and nothing is sent.
 """
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import config
 from core import db
@@ -16,6 +16,7 @@ from core.app import app
 
 TICK = 30  # seconds
 ACTIONS = ("message", "agent")
+RETRY_DELAYS = (timedelta(minutes=2), timedelta(minutes=10))  # a failed one-off job is tried again after each
 
 db.ensure_schema("""
 CREATE TABLE IF NOT EXISTS jobs(
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS jobs(
 );
 """)
 db.add_column("jobs", "area", "TEXT NOT NULL DEFAULT 'main'")  # the channel it was set up in
+db.add_column("jobs", "failures", "INTEGER NOT NULL DEFAULT 0")  # failed runs of a one-off job so far
 
 
 def add(title: str, payload: str, at: datetime, action: str = "agent", recurrence: str = "none",
@@ -101,6 +103,25 @@ async def run_job(j: dict) -> str:
     return "sent"
 
 
+async def _retry_or_report(j: dict, error: Exception) -> str:
+    """A one-off job that failed would otherwise be lost: try it again later, then tell the owner."""
+    failures = j["failures"] + 1
+    if failures <= len(RETRY_DELAYS):
+        retry_at = db.now() + RETRY_DELAYS[failures - 1]
+        db.conn.execute("UPDATE jobs SET enabled=1, next_run=?, failures=? WHERE id=?",
+                        (db.fmt(retry_at), failures, j["id"]))
+        db.conn.commit()
+        return f" (will retry at {db.pretty(db.fmt(retry_at))})"
+    db.conn.execute("UPDATE jobs SET failures=? WHERE id=?", (failures, j["id"]))
+    db.conn.commit()
+    try:
+        await app.notify(f"⚠️ Job #{j['id']} \"{j['title']}\" failed {failures} times and was given up on "
+                         f"(last error: {error!r}). Its instruction was: {j['payload']}", j.get("area") or "main")
+    except Exception as notify_error:  # noqa: BLE001
+        print(f"[jobs] #{j['id']}: couldn't tell the owner either: {notify_error!r}")
+    return " (gave up)"
+
+
 async def tick() -> None:
     due = [dict(r) for r in db.conn.execute(
         "SELECT * FROM jobs WHERE enabled=1 AND next_run<=? ORDER BY next_run", (db.fmt(db.now()),))]
@@ -111,6 +132,8 @@ async def tick() -> None:
         except Exception as e:
             result = f"error: {e!r}"
             print(f"[jobs] #{j['id']} failed: {e!r}")
+            if j["recurrence"] == "none":
+                result += await _retry_or_report(j, e)
         db.conn.execute("UPDATE jobs SET last_run=?, last_result=? WHERE id=?",
                         (db.fmt(db.now()), result[:500], j["id"]))
         db.conn.commit()
