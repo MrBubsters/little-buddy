@@ -31,6 +31,7 @@ db.add_column("items", "deleted_at", "TEXT")  # soft delete: deleted items can b
 db.add_column("items", "gcal_id", "TEXT")
 db.add_column("items", "all_day", "INTEGER NOT NULL DEFAULT 0")
 db.add_column("items", "done_at", "TEXT")
+db.add_column("items", "end_at", "TEXT")  # when a synced event ends; NULL = treated as ending at due_at
 conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_gcal ON items(gcal_id)")
 conn.commit()
 
@@ -96,6 +97,7 @@ def update_item(item_id: int, **fields) -> dict | None:
         else:
             default_remind, changes["all_day"] = _default_remind(due, kind), 0
         changes["due_at"] = fmt(due)
+        changes["end_at"] = None  # the old end no longer fits; the next calendar sync reads the new one
         if "remind_at" not in changes:
             changes["remind_at"] = fmt(default_remind)
     if "remind_at" in changes:
@@ -143,7 +145,9 @@ def done_since(since: datetime) -> list[dict]:
 
 
 def events_between(start: datetime, end: datetime) -> list[dict]:
-    rows = conn.execute("SELECT * FROM items WHERE kind='event' AND deleted_at IS NULL AND due_at >= ? AND due_at < ? ORDER BY due_at",
+    """Events that overlap [start, end): a trip that began before `start` and is still going counts."""
+    rows = conn.execute("SELECT * FROM items WHERE kind='event' AND deleted_at IS NULL AND COALESCE(end_at, due_at) >= ?"
+                        " AND due_at < ? ORDER BY due_at",
                         (fmt(start), fmt(end)))
     return [dict(r) for r in rows]
 
@@ -262,8 +266,10 @@ def list_items(days_ahead: int = 7, category: str | None = None, include_done=Fa
                exclude_category: str | None = None) -> list[dict]:
     """Open items that are overdue, due within `days_ahead`, or have no date."""
     end = fmt(now() + timedelta(days=days_ahead))
-    # Past events are simply over; only tasks/deadlines/reminders can be overdue.
-    sql = "SELECT * FROM items WHERE deleted_at IS NULL AND (due_at IS NULL OR due_at <= ?) AND NOT (kind='event' AND due_at < ?)"
+    # Events that have ended are simply over (one with no end is over once it starts); only
+    # tasks/deadlines/reminders can be overdue.
+    sql = ("SELECT * FROM items WHERE deleted_at IS NULL AND (due_at IS NULL OR due_at <= ?)"
+           " AND NOT (kind='event' AND COALESCE(end_at, due_at) < ?)")
     args: list = [end, fmt(now())]
     if not include_done:
         sql += " AND done=0"
@@ -304,6 +310,8 @@ def describe(item: dict) -> str:
         when = when[:10] + " (all day)"
     if item["due_at"]:
         when += f" ({relative(item['due_at'])})"
+    if item.get("end_at") and item["due_at"] and item["end_at"][:10] > item["due_at"][:10]:
+        when += " until " + (pretty(item["end_at"])[:10] if item.get("all_day") else pretty(item["end_at"]))
     icon = CATEGORY_ICONS.get(item["category"], "")
     s = f"{icon} #{item['id']} [{item['kind']}/{item['category']}] {item['title']} — {when}"
     if item.get("gcal_id"):
@@ -323,7 +331,7 @@ def describe(item: dict) -> str:
 
 # ---------- Google Calendar mirror ----------
 def upsert_gcal(ev: dict) -> None:
-    """Insert/update a synced event. ev: gcal_id, title, due_at, all_day, notes, category|None.
+    """Insert/update a synced event. ev: gcal_id, title, due_at, end_at|None, all_day, notes, category|None.
     Keeps local-only state (done, custom remind_at) unless the event time changed. Caller commits."""
     row = conn.execute("SELECT * FROM items WHERE gcal_id=?", (ev["gcal_id"],)).fetchone()
     due = parse(ev["due_at"])
@@ -331,24 +339,26 @@ def upsert_gcal(ev: dict) -> None:
     past = int(due < now())
     if row is None:
         conn.execute(
-            "INSERT INTO items(kind,title,notes,category,due_at,remind_at,all_day,reminded,gcal_id,created_at)"
-            " VALUES('event',?,?,?,?,?,?,?,?,?)",
-            (ev["title"], ev["notes"], ev["category"] or "personal", fmt(due), fmt(remind),
+            "INSERT INTO items(kind,title,notes,category,due_at,end_at,remind_at,all_day,reminded,gcal_id,created_at)"
+            " VALUES('event',?,?,?,?,?,?,?,?,?,?)",
+            (ev["title"], ev["notes"], ev["category"] or "personal", fmt(due), ev.get("end_at"), fmt(remind),
              int(ev["all_day"]), past, ev["gcal_id"], fmt(now())),
         )
         return
-    # Google owns title/notes/recurrence for synced events (each occurrence is its own row).
-    conn.execute("UPDATE items SET title=?, notes=?, category=COALESCE(?,category), recurrence='none'"
-                 " WHERE id=?", (ev["title"], ev["notes"], ev["category"], row["id"]))
+    # Google owns title/notes/end/recurrence for synced events (each occurrence is its own row).
+    conn.execute("UPDATE items SET title=?, notes=?, end_at=?, category=COALESCE(?,category), recurrence='none'"
+                 " WHERE id=?", (ev["title"], ev["notes"], ev.get("end_at"), ev["category"], row["id"]))
     if row["due_at"] != fmt(due) or row["all_day"] != int(ev["all_day"]):
         conn.execute("UPDATE items SET due_at=?, remind_at=?, all_day=?, reminded=? WHERE id=?",
                      (fmt(due), fmt(remind), int(ev["all_day"]), past, row["id"]))
 
 
 def prune_gcal(seen: set[str], start: str, end: str) -> int:
-    """Delete synced items in [start, end] that no longer exist in Google Calendar."""
-    rows = conn.execute("SELECT id, gcal_id FROM items WHERE gcal_id IS NOT NULL AND due_at BETWEEN ? AND ?",
-                        (start, end)).fetchall()
+    """Delete synced items overlapping (start, end) that no longer exist in Google Calendar. Both bounds are strict,
+    like Google's own window (an event is listed only if it ends after timeMin and starts before timeMax), so an
+    event on the edge that Google left out is not mistaken for a deleted one."""
+    rows = conn.execute("SELECT id, gcal_id FROM items WHERE gcal_id IS NOT NULL AND COALESCE(end_at, due_at) > ?"
+                        " AND due_at < ?", (start, end)).fetchall()
     gone = [(r["id"],) for r in rows if r["gcal_id"] not in seen]
     conn.executemany("DELETE FROM items WHERE id=?", gone)
     conn.commit()

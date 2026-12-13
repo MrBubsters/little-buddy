@@ -230,9 +230,9 @@ Items synced with Google Calendar carry an additional calendar icon.
 Small local models make mistakes, so the code around the model checks its work:
 
 - **Confirmation first** for anything hard to undo or visible to others, such as merging or closing a PR,
-  discarding a ticket's branch, or deleting or moving an event that lives in Google Calendar. You get
-  **Confirm / Cancel** buttons (they keep working after a restart); a plain "yes" / "no" or
-  `!confirm <n>` / `!deny <n>` also works.
+  discarding a ticket's branch, or deleting, moving or adding notes to an event that lives in Google
+  Calendar. You get **Confirm / Cancel** buttons (they keep working after a restart); a plain "yes" / "no"
+  or `!confirm <n>` / `!deny <n>` also works.
 - **Nothing is claimed that didn't happen.** Every change appears as a receipt line under the reply,
   written by the code, not the model. If the model says "added!" without calling a tool, it is asked again
   with a strict JSON schema; if it still does nothing, the reply says so.

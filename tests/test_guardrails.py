@@ -423,8 +423,8 @@ class PlannerGuardTest(unittest.TestCase):
             out = run(REGISTRY.run("update_item", {"item": "team offsite", "due_at": "2030-06-02 10:00"}, said("move it")))
             self.assertTrue(out.startswith(confirm.PREFIX))
             self.assertEqual(store.get_item(item["id"])["due_at"], "2030-06-01T10:00")
-            # Notes on the same event don't need a yes.
-            self.assertFalse(planner._confirm_update({"item": "team offsite", "notes": "bring laptop"}, said("x")))
+            # Notes are added to the event's Google description, which guests see: that needs a yes too.
+            self.assertTrue(planner._confirm_update({"item": "team offsite", "notes": "bring laptop"}, said("x")))
         finally:
             gcal.enabled = real
 

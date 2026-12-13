@@ -352,18 +352,34 @@ def _peek(ref, ctx) -> dict | None:
         return None
 
 
+def _added_notes(item: dict, notes: str | None) -> str:
+    """What `notes` adds to a synced event's description (models often resend the synced text plus their addition)."""
+    notes, old = (notes or "").strip(), (item.get("notes") or "").strip()
+    if old and notes.startswith(old):
+        notes = notes[len(old):].lstrip(" |-—;,.\n")
+    return notes
+
+
 def _confirm_update(args: dict, ctx: ToolContext) -> str | None:
-    """Moving an event that lives on Google Calendar changes it for everyone invited: ask first."""
+    """Moving an event that lives on Google Calendar, or adding to its description, changes it for everyone
+    invited: ask first."""
     item = _peek(args.get("item"), ctx)
-    if not item or not _synced(item) or not args.get("due_at"):
+    if not item or not _synced(item):
         return None
-    try:
-        new = db.pretty(db.fmt(db.parse(args["due_at"])))
-    except ValueError:
-        return None  # the real call reports the bad time
-    if db.fmt(db.parse(args["due_at"])) == item["due_at"]:
-        return None
-    return f"Move \"{item['title']}\" on Google Calendar from {db.pretty(item['due_at'])} to {new}?"
+    questions = []
+    if args.get("due_at"):
+        try:
+            new = db.fmt(db.parse(args["due_at"]))
+        except ValueError:
+            return None  # the real call reports the bad time
+        if new != item["due_at"]:
+            questions.append(f"Move \"{item['title']}\" on Google Calendar from {db.pretty(item['due_at'])} to "
+                             f"{db.pretty(new)}?")
+    added = _added_notes(item, args.get("notes"))
+    if added:
+        questions.append(f"Add \"{added[:200]}\" to the description of \"{item['title']}\" on Google Calendar "
+                         f"(guests see it too)?")
+    return " ".join(questions) or None
 
 
 def _wants_delete(said: str) -> bool:
@@ -397,16 +413,23 @@ async def update_item(item: ItemRef, title: str = None, due_at: When = None, rem
         return f"Error: nothing to change was given for #{id} {item['title']}. Pass the field(s) to update."
     for value in (due_at, remind_at):
         db.parse(value)
+    tail = ""
     if _synced(item):
         fields.pop("recurrence", None)  # series rules are managed in Google Calendar
+        # Google owns the description (meeting links, agendas): notes are added to its end, never replace it.
+        added = _added_notes(item, fields.pop("notes", None))
         try:
-            await asyncio.to_thread(gcal.patch_event, item["gcal_id"], fields.get("title"), fields.get("due_at"),
-                                    fields.get("notes"), fields.get("category"))
+            event = await asyncio.to_thread(gcal.patch_event, item["gcal_id"], fields.get("title"),
+                                            fields.get("due_at"), added, fields.get("category"))
         except Exception as e:
             gcal.mark_down(e)
             return (f"Error: Google Calendar can't be reached ({e.__class__.__name__}), so \"{item['title']}\" was "
                     f"NOT changed. Tell {config.owner()} it needs reconnecting.")
-    return "Updated: " + store.describe(store.update_item(id, **fields))
+        if added and event:
+            fields["notes"] = gcal._normalize(event)["notes"]  # what Google has now, as the next sync reads it
+        if notes is not None and not added:
+            tail = " (notes unchanged: a Google Calendar description is only ever added to, never replaced)"
+    return "Updated: " + store.describe(store.update_item(id, **fields)) + tail
 
 
 @tool(writes=True, aliases=_ITEM_ALIASES)
@@ -657,7 +680,7 @@ def agenda(days: int, include_work: bool | None = None, area: str = "") -> str:
     for it in store.list_items(days, only, exclude_category=None if include_work else "work"):
         if not it["due_at"]:
             undated.append(it)
-        elif it["due_at"] < db.fmt(n):
+        elif it["due_at"] < db.fmt(n) and it["kind"] != "event":  # events listed after their start are ongoing
             overdue.append(it)
         elif it["due_at"] <= today_end:
             today.append(it)
