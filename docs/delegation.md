@@ -160,10 +160,26 @@ When a run opens or updates a PR, each reviewer in turn:
 - gets a throwaway, detached checkout of the PR's head commit (never the worker's worktree) and runs read-only:
   Claude Code refuses editing and PR tools, and for OpenCode it rests on the instructions; the checkout is
   deleted afterwards;
+- finds the checkout ready to test: the assistant first installs its dependencies and runs the repository's
+  checks (see below), and tells the reviewer what it saw;
 - reads the diff and surrounding code, may run the tests, and answers with `Verdict: approve` or
   `Verdict: changes requested`, a summary, and its findings about particular lines of code;
 - has its review posted on the PR as a GitHub review (`AGENT_REVIEW_COMMENT`, as your `gh` user), with each of those
   findings as a comment on the line it is about, and summarised in the ticket's thread.
+
+A fresh checkout has only the tracked files, so before each review the assistant gets it ready
+(`AGENT_REVIEW_SETUP`, on by default):
+- **Dependencies**: `npm ci` for a `package-lock.json` (`pnpm install --frozen-lockfile` / `yarn install
+  --frozen-lockfile` for their lockfiles), and for a `requirements.txt` a `.venv` in the checkout with
+  `pip install -r requirements.txt`.
+- **Checks**: the commands in the fenced block under a "Checks" heading in the repository's `CONTRIBUTING.md`,
+  else the `test` and `typecheck` scripts of its `package.json`. Only well-known test commands are run (the same
+  list as for a ticket's test command); each may take `AGENT_VERIFY_TIMEOUT` seconds.
+
+The reviewer is given each command's result, with the last lines of any that failed, and can run the tests
+itself. The results are also listed under the review in the ticket's thread, and the complete output is kept as
+`checks.log` in the run's artifacts. If the install fails, the checks are skipped and the reviewer is told. For a
+PR from a fork the assistant runs none of this itself: installing and testing executes the PR's code.
 
 GitHub only takes comments on lines the PR's diff shows, so a finding about any other line goes in the review's
 summary instead. If GitHub refuses the review, it is posted as one ordinary PR comment with every finding listed.
@@ -251,6 +267,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
 | `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
+| `AGENT_REVIEW_SETUP` | Install dependencies and run the repository's checks in a review's checkout before the reviewer starts (default on). |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run and review; runs still going count with their full budget, and so do runs that ended without reporting a cost after doing some work or being cut off, e.g. timed out or stopped). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |
