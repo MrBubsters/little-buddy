@@ -3,9 +3,12 @@
     .venv\\Scripts\\python -m unittest discover tests
 """
 import asyncio
+import contextlib
+import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from datetime import timedelta
 
@@ -18,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from typing import Annotated, Literal  # noqa: E402
 
+import config  # noqa: E402
 from core import agent, db, llm, memory, scheduler, skills  # noqa: E402
 from core.app import app  # noqa: E402
 from core.llm import Reply  # noqa: E402
@@ -36,7 +40,10 @@ class FakeLLM(llm.Provider):
 
     async def chat(self, messages, tools=None, **kw):
         self.calls.append({"messages": [dict(m) for m in messages], "tools": tools})
-        return self.replies.pop(0) if self.replies else Reply("ok")
+        reply = self.replies.pop(0) if self.replies else Reply("ok")
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def call(name, **args):
@@ -45,6 +52,26 @@ def call(name, **args):
 
 def run(coro):
     return asyncio.run(coro)
+
+
+@contextlib.contextmanager
+def settings(**values):
+    """Set config values for one test, whatever environment the first test module to load started with."""
+    before = {name: getattr(config, name) for name in values}
+    for name, value in values.items():
+        setattr(config, name, value)
+    try:
+        yield
+    finally:
+        for name, value in before.items():
+            setattr(config, name, value)
+
+
+def request_tokens(messages, schemas):
+    """Everything one request sends, as the agent counts it: every message, replayed tool calls, tool schemas."""
+    return llm.tokens(json.dumps(schemas)) + sum(
+        llm.tokens(m["content"]) + (llm.tokens(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
+        for m in messages)
 
 
 class ToolSchemaTest(unittest.TestCase):
@@ -209,10 +236,136 @@ class AgentTest(unittest.TestCase):
             db.add_message("user", f"message {i} " + "x" * 2000, "big")
             db.add_message("assistant", "ok", "big")
         llm.set_provider(FakeLLM())
-        msgs, _ = run(agent.build_messages("hi", ToolContext(conversation="big")))
+        with settings(LLM_CONTEXT=8192, LLM_REPLY_TOKENS=1024):
+            msgs, schemas = run(agent.build_messages("hi", ToolContext(conversation="big")))
         total = sum(llm.tokens(m["content"]) for m in msgs)
         self.assertLess(total, 8192)
         self.assertGreater(len(msgs), 2)
+        self.assertLessEqual(request_tokens(msgs, schemas) + 1024, 8192)  # with the tools and the reply's share
+        # The previous exchange is there even though its message is long: cut down, not dropped.
+        self.assertEqual([m["role"] for m in msgs[-3:]], ["user", "assistant", "user"])
+        self.assertTrue(msgs[-3]["content"].startswith("message 29 "))
+        self.assertEqual(msgs[-2]["content"], "ok")
+
+    def _chatty_history(self, conversation):
+        for i in range(10):
+            db.add_message("user", f"what about thing number {i}? tell me a bit more about it", conversation)
+            db.add_message("assistant", f"Thing {i} is fine. " + "Here is some detail about it. " * 6, conversation)
+
+    def test_default_context_keeps_the_previous_exchange(self):
+        """All skills on the default 6144-token context: the last exchange is sent whole and the request fits."""
+        self._chatty_history("small")
+        llm.set_provider(FakeLLM())
+        ctx = ToolContext(conversation="small")
+        with settings(LLM_CONTEXT=6144, LLM_REPLY_TOKENS=1024, AGENT_REPOS={}):
+            msgs, schemas = run(agent.build_messages("and the last one?", ctx))
+            again, _ = run(agent.build_messages("a different question, to check the system prompt is stable", ctx))
+            offered = {t.name for t in REGISTRY.available(ctx)}
+            self.assertIn("guides shortened", agent.describe_budget(ctx))     # !status says what gave way
+        self.assertLessEqual(request_tokens(msgs, schemas) + 1024, 6144)
+        self.assertEqual(msgs[-3]["content"], "what about thing number 9? tell me a bit more about it")
+        self.assertTrue(msgs[-2]["content"].startswith("Thing 9 is fine.") and msgs[-2]["content"].endswith("about it."))
+        self.assertEqual({s["function"]["name"] for s in schemas}, offered)   # no tool was taken away to make room
+        self.assertGreater(len(offered), 15)
+        system = msgs[0]["content"]
+        for guide in ("Planner (events, deadlines, tasks, reminders):", "Memory:", "Scheduled jobs", "Check-ins:"):
+            self.assertIn(guide, system)                                      # guides are shortened, not removed
+        self.assertIn("How to work:", system)
+        self.assertEqual(system, again[0]["content"])                         # and still cacheable
+
+    def test_small_context_with_coding_tools_still_fits(self):
+        """AGENT_REPOS adds nine tools: guides give way before the request overflows or the history goes."""
+        self._chatty_history("coding")
+        llm.set_provider(FakeLLM())
+        ctx = ToolContext(conversation="coding")
+        with settings(LLM_CONTEXT=6144, LLM_REPLY_TOKENS=1024, AGENT_REPOS={"demo": "demo"}):
+            msgs, schemas = run(agent.build_messages("and the last one?", ctx))
+        self.assertIn("open_ticket", {s["function"]["name"] for s in schemas})
+        self.assertLessEqual(request_tokens(msgs, schemas) + 1024, 6144)
+        self.assertEqual(msgs[-3]["content"], "what about thing number 9? tell me a bit more about it")
+        self.assertTrue(msgs[-2]["content"].startswith("Thing 9 is fine."))
+        self.assertIn("How to work:", msgs[0]["content"])
+        self.assertTrue(msgs[-1]["content"].endswith("and the last one?"))
+
+    def test_long_live_context_is_cut_before_the_previous_exchange(self):
+        self._chatty_history("live")
+        llm.set_provider(FakeLLM())
+        skills.SKILLS["bulky"] = types.SimpleNamespace(context=lambda ctx, query: "FIRST LINE\n" + "an open item\n" * 3000)
+        self.addCleanup(skills.SKILLS.pop, "bulky")
+        with settings(LLM_CONTEXT=6144, LLM_REPLY_TOKENS=1024, AGENT_REPOS={}):
+            msgs, schemas = run(agent.build_messages("and the last one?", ToolContext(conversation="live")))
+        self.assertLessEqual(request_tokens(msgs, schemas) + 1024, 6144)
+        self.assertEqual(msgs[-3]["content"], "what about thing number 9? tell me a bit more about it")
+        self.assertTrue(msgs[-2]["content"].startswith("Thing 9 is fine."))
+        newest = msgs[-1]["content"]
+        self.assertIn("FIRST LINE", newest)
+        self.assertIn("(cut off)", newest)
+        self.assertIn("What you know about Sam", newest)
+        self.assertTrue(newest.startswith("<context>\nNow: ") and newest.endswith("and the last one?"))
+
+    def test_guides_are_shortened_from_the_end_and_evenly(self):
+        long = "Long:\n" + "\n".join(f"- long rule {i} " + "x" * 60 for i in range(10))
+        short = "Short:\n- the one rule that matters " + "y" * 120 + "\n- a nicety"
+        self.assertEqual(agent._fit_guides([long, short], 10_000), [long, short])
+        fitted = agent._fit_guides([long, short], 200)
+        self.assertLessEqual(llm.tokens("\n\n".join(fitted)), 200)
+        self.assertTrue(long.startswith(fitted[0]) and short.startswith(fitted[1]))   # only ends are dropped
+        self.assertIn("- long rule 0", fitted[0])
+        self.assertIn("the one rule that matters", fitted[1])   # the short guide isn't emptied to spare the long one
+        self.assertNotIn("- long rule 9", fitted[0])
+        self.assertEqual(agent._fit_guides([long, short], 0), [])
+
+    def test_roomy_context_keeps_whole_guides(self):
+        llm.set_provider(FakeLLM())
+        with settings(LLM_CONTEXT=32768, LLM_REPLY_TOKENS=1024):
+            system = run(agent.build_messages("hi", ToolContext()))[0][0]["content"]
+            self.assertNotIn("guides shortened", agent.describe_budget(ToolContext()))
+        for name, mod in skills.SKILLS.items():
+            guide = getattr(mod, "GUIDE", None)
+            if isinstance(guide, str) and any(t.skill == name and t.is_enabled() for t in REGISTRY.tools.values()):
+                self.assertIn(guide.replace("{owner}", "Sam").strip(), system, name)
+
+    def test_model_failure_after_a_tool_ran_keeps_the_receipt_and_history(self):
+        fake = FakeLLM(Reply("", [call("remember", fact="Sam's brother is Leo.")]), ConnectionError("down"))
+        llm.set_provider(fake)
+        with settings(LLM_RETRIES=0):
+            reply = run(agent.chat("my brother is Leo", ToolContext(conversation="e1")))
+        self.assertIn("-# ✔ Remembered", reply)
+        self.assertIn("ConnectionError", reply)
+        self.assertIn("-# ⚠", reply)
+        saved = db.recent_messages(5, "e1", with_tools=True)
+        self.assertEqual([m["role"] for m in saved], ["user", "assistant"])
+        self.assertEqual(saved[1]["tools"][0]["name"], "remember")
+        self.assertIn("model:error", [r["action"] for r in db.audit_recent(3)])
+        # The next message shows the model what was done, so it isn't done twice.
+        msgs, _ = run(agent.build_messages("thanks", ToolContext(conversation="e1")))
+        replayed = [m for m in msgs if m.get("tool_calls")]
+        self.assertEqual(replayed[0]["tool_calls"][0]["name"], "remember")
+        self.assertFalse(any("-# " in (m["content"] or "") for m in msgs))
+
+    def test_model_failure_after_a_confirmation_was_requested_still_shows_it(self):
+        def launch_rocket(rocket: str):
+            """Launch a rocket."""
+            return "Launched."
+        REGISTRY.add(build_tool(launch_rocket, writes=True, confirm=lambda args, ctx: f"Launch {args['rocket']}?"))
+        self.addCleanup(REGISTRY.tools.pop, "launch_rocket")
+        llm.set_provider(FakeLLM(Reply("", [call("launch_rocket", rocket="Ariane")]), TimeoutError("slow")))
+        ctx = ToolContext(conversation="e2")
+        with settings(LLM_RETRIES=0):
+            reply = run(agent.chat("launch Ariane", ctx))
+        self.assertIn("-# ⏳ Needs confirmation", reply)
+        self.assertIn("TimeoutError", reply)
+        self.assertNotIn("-# ✔", reply)
+        self.assertEqual(len(ctx.extra["pending"]), 1)
+        self.assertEqual(len(db.recent_messages(5, "e2")), 2)
+
+    def test_model_failure_before_any_change_is_raised(self):
+        for script in ([ConnectionError("down")],
+                       [Reply("", [call("list_jobs")]), ConnectionError("down")]):   # only a read ran
+            llm.set_provider(FakeLLM(*script))
+            with settings(LLM_RETRIES=0), self.assertRaises(ConnectionError):
+                run(agent.chat("what's scheduled?", ToolContext(conversation="e3")))
+            self.assertEqual(db.recent_messages(5, "e3"), [])
 
 
 class MemoryTest(unittest.TestCase):

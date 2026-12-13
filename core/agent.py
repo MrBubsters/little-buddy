@@ -45,7 +45,14 @@ information (like the schedule) and what you know about {owner}. Use it, but it'
 anyone said, so don't mention the block itself.""".replace("{owner}", config.owner())
 
 TOOL_RESULT_SHARE = 0.25   # max share of the remaining budget one tool result may use
-MEMORY_SHARE = 0.35        # share of the remaining budget for memories (the rest is chat history)
+MEMORY_SHARE = 0.35        # share of the budget beyond the history reserve for memories (the rest is chat history)
+# When the context is too small for everything, this gives way, in order: older chat, memories beyond
+# MIN_MEMORY_TOKENS, the ends of the skills' guides, then the end of the live context. The tool schemas, the
+# persona and rules, and the newest message's own text are never cut.
+MIN_HISTORY_TOKENS = 300   # kept for recent chat whatever else is tight: about one exchange with a tool call
+MIN_MEMORY_TOKENS = 100    # memories always get this much
+NEWEST_MESSAGE_TOKENS = 500  # room planned for a typical newest message: its text, live context and memories
+_CUT = " … (cut off)"
 
 
 def persona() -> str:
@@ -88,6 +95,36 @@ async def _live_context(ctx: ToolContext, query: str) -> list[str]:
     return out
 
 
+def _fit_guides(guides: list[str], room: int) -> list[str]:
+    """`guides` shortened to `room` tokens, for a context too small to hold them whole.
+
+    A guide lists what matters most first, so lines go from the end, one at a time, each from the guide that
+    keeps the largest share of its text without that line: all of them shrink about evenly, and a short guide
+    isn't left as a bare heading while a long one is whole. Once each is down to its first line, whole guides
+    go, longest first. The result depends only on the guides and the room, not on the message, so the system
+    prompt stays the same from one request to the next."""
+    kept = [guide.splitlines() for guide in guides]
+
+    def share_without_last_line(i: int) -> float:
+        return len("\n".join(kept[i][:-1])) / len(guides[i])
+    while kept and llm.tokens("\n\n".join("\n".join(lines) for lines in kept)) > room:
+        shortenable = [i for i, lines in enumerate(kept) if len(lines) > 1]
+        if shortenable:
+            kept[max(shortenable, key=share_without_last_line)].pop()
+        else:
+            longest = max(range(len(kept)), key=lambda i: len(kept[i][0]))
+            guides, kept = guides[:longest] + guides[longest + 1:], kept[:longest] + kept[longest + 1:]
+    return ["\n".join(lines) for lines in kept]
+
+
+def _cut_to(text: str, room: int) -> str:
+    """`text` cut to about `room` tokens, saying so ('' when there's no room for a useful part of it)."""
+    if llm.tokens(text) <= room:
+        return text
+    chars = (room - 1) * 3 - len(_CUT)
+    return text[:chars].rstrip() + _CUT if chars >= 60 else ""
+
+
 def _memory_section(facts: list[dict], notes: list[dict], complete: bool) -> str:
     owner = config.owner()
     lines = [f"What you know about {owner} (background: use it when it's relevant, don't recite it):"]
@@ -108,16 +145,35 @@ def _speaker_section(ctx: ToolContext) -> str:
             f"details unless {config.owner()} is clearly happy for you to.")
 
 
-def system_prompt(ctx: ToolContext, tool_skills: set[str]) -> str:
+def system_prompt(ctx: ToolContext, tool_skills: set[str], max_tokens: int | None = None) -> str:
     """Everything that stays the same from message to message.
 
     Keep anything that changes (the time, the agenda, memories) OUT of here: the model server reuses
     the unchanged start of a prompt from its cache, and on slower GPUs re-reading a few thousand
     tokens on every message costs seconds. Changing parts go in the <context> block instead.
+
+    With `max_tokens`, the skills' guides are shortened until the prompt fits (see `_fit_guides`).
     """
-    parts = [persona(), areas.note(ctx.area), style.for_mode(ctx.mode), *_guides(ctx, tool_skills),
-             RULES.replace("{owner}", config.owner()), CONTEXT_NOTE]
-    return "\n\n".join(p for p in parts if p)
+    before = [persona(), areas.note(ctx.area), style.for_mode(ctx.mode)]
+    after = [RULES.replace("{owner}", config.owner()), CONTEXT_NOTE]
+    guides = _guides(ctx, tool_skills)
+    if max_tokens is not None:
+        fixed = llm.tokens("\n\n".join(p for p in before + after if p))
+        guides = _fit_guides(guides, max_tokens - fixed - len(guides))  # each guide adds a blank line
+    return "\n\n".join(p for p in [*before, *guides, *after] if p)
+
+
+def _system_room(schemas: list[dict]) -> int:
+    """Tokens the system prompt may use: what the tools and the reply leave, less the room kept for the newest
+    message and the previous exchange. A fixed amount (not what one message happens to need), so the system
+    prompt is the same on every request."""
+    return (config.LLM_CONTEXT - config.LLM_REPLY_TOKENS - llm.tokens(json.dumps(schemas))
+            - NEWEST_MESSAGE_TOKENS - MIN_HISTORY_TOKENS)
+
+
+def _history_cost(group: list[dict]) -> int:
+    return sum(llm.tokens(x["content"]) + 4 + (llm.tokens(json.dumps(x["tool_calls"])) if x.get("tool_calls") else 0)
+               for x in group)
 
 
 async def build_messages(text: str, ctx: ToolContext) -> tuple[list[dict], list[dict]]:
@@ -130,27 +186,28 @@ async def build_messages(text: str, ctx: ToolContext) -> tuple[list[dict], list[
     """
     tools = REGISTRY.available(ctx)
     schemas = [t.schema() for t in tools]
-    system = system_prompt(ctx, {t.skill for t in tools})
+    system = system_prompt(ctx, {t.skill for t in tools}, _system_room(schemas))
     n = db.now()
-    live = [f"Now: {n.strftime('%A %Y-%m-%d %H:%M')} ({config.TZ.key}). "
-            f"Tomorrow is {(n + timedelta(days=1)).strftime('%A %Y-%m-%d')}.",
-            _speaker_section(ctx), *await _live_context(ctx, text)]
-
+    now = (f"Now: {n.strftime('%A %Y-%m-%d %H:%M')} ({config.TZ.key}). "
+           f"Tomorrow is {(n + timedelta(days=1)).strftime('%A %Y-%m-%d')}.")
     budget = config.LLM_CONTEXT - config.LLM_REPLY_TOKENS
-    budget -= (llm.tokens(json.dumps(schemas)) + llm.tokens(system) + llm.tokens("\n\n".join(live))
-               + llm.tokens(text) + 60)
-    if budget < 200:
-        print(f"[agent] context is tight ({budget} tokens left for memory/history). "
-              f"Raise LLM_CONTEXT or turn off skills with SKILLS_DISABLED.")
-    mem_budget = max(100, int(budget * MEMORY_SHARE))
+    budget -= llm.tokens(json.dumps(schemas)) + llm.tokens(system) + llm.tokens(now) + llm.tokens(text) + 60
+    # Live context is cut only when it would use the room kept for the previous exchange and the memories.
+    live = _cut_to("\n\n".join(x for x in (_speaker_section(ctx), *await _live_context(ctx, text)) if x),
+                   budget - MIN_HISTORY_TOKENS - MIN_MEMORY_TOKENS)
+    budget -= llm.tokens(live)
+    mem_budget = max(MIN_MEMORY_TOKENS, int((budget - MIN_HISTORY_TOKENS) * MEMORY_SHARE))
     facts, notes, complete = await memory.for_prompt(text, mem_budget)
-    live.append(_memory_section(facts, notes, complete))
-    budget -= llm.tokens(live[-1])
+    remembered = _memory_section(facts, notes, complete)
+    budget -= llm.tokens(remembered)
+    if budget < MIN_HISTORY_TOKENS:
+        print(f"[agent] context is tight ({budget} tokens left for history). "
+              f"Raise LLM_CONTEXT or turn off skills with SKILLS_DISABLED.")
 
     # Recent conversation, newest first, until the budget runs out. An earlier reply that used tools is
     # replayed with its tool calls: shown only the prose ("I've added it"), a small model imitates the
     # prose and stops calling tools.
-    history, used = [], 0
+    recent = []
     for m in reversed(db.recent_messages(config.HISTORY_MESSAGES, ctx.conversation, with_tools=True)):
         group = [{"role": m["role"], "content": m["content"]}]
         if m["role"] == "assistant":
@@ -163,17 +220,28 @@ async def build_messages(text: str, ctx: ToolContext) -> tuple[list[dict], list[
                          *({"role": "tool", "content": str(c.get("result") or "")[:240], "tool_call_id": i,
                             "name": c["name"]} for i, c in zip(ids, calls)),
                          group[0]]
-        cost = sum(llm.tokens(x["content"]) + 4 + (llm.tokens(json.dumps(x["tool_calls"])) if x.get("tool_calls") else 0)
-                   for x in group)
-        if used + cost > budget:
-            break
+        recent.append(group)
+    # The previous exchange (back to the last thing the user said) is always shown: a message of it that
+    # doesn't fit is cut down, without its tool calls, instead of ending the history there.
+    asked = next((i for i, group in enumerate(recent) if group[-1]["role"] == "user"), None)
+    history, used = [], 0
+    for i, group in enumerate(recent):
+        cost, left = _history_cost(group), budget - used
+        if asked is not None and i < asked:  # a reply: leave the message it answers its room, up to half
+            left -= min(_history_cost(recent[asked]), left // 2)
+        if cost > left:
+            cut = _cut_to(group[-1]["content"], left - 4) if asked is not None and i <= asked else ""
+            if not cut:
+                break
+            group = [{**group[-1], "content": cut}]
+            cost = _history_cost(group)
         history[0:0] = group
         used += cost
     while history and history[0]["role"] != "user":
         history.pop(0)  # don't start mid-exchange
 
     said = text if ctx.is_owner else f"({ctx.speaker or 'someone'} says) {text}"
-    block = "\n\n".join(x for x in live if x)
+    block = "\n\n".join(x for x in (now, live, remembered) if x)
     user = f"<context>\n{block}\n</context>\n\n{said}"
     return [{"role": "system", "content": system}, *history, {"role": "user", "content": user}], schemas
 
@@ -192,6 +260,8 @@ _CLAIM_NUDGE = ("[System check: your reply says you saved or changed something, 
                 "turn, so nothing was saved. Call the right tool now (e.g. complete_item, update_item, add_item, "
                 "remember, update_memory), or rewrite your reply without claiming it.]")
 _UNSAVED = "-# ⚠ Nothing was changed this turn."
+# Shown under the receipts when the model stopped answering after a tool had already changed something.
+_MODEL_FAILED = "-# ⚠ The model stopped answering after that ({error}), so only what's listed here was done."
 # Receipt lines ("-# ✔ Done: ...") are written by the code, never by the model. They're kept out of the
 # history the model sees, because small models copy them and "confirm" changes they never made.
 _RECEIPT = re.compile(r"^-# .*$\n?", re.M)
@@ -336,12 +406,24 @@ async def _run_calls(calls: list[dict], messages: list[dict], schemas: list[dict
 async def _chat(text: str, ctx: ToolContext) -> str:
     ctx.extra.setdefault("user_text", text)  # tools check what was actually asked against what the model passes
     messages, schemas = await build_messages(text, ctx)
-    reply, receipts, waiting, nudged, called, truncated = "", [], [], False, False, False
+    reply, receipts, waiting, nudged, called, truncated, failure = "", [], [], False, False, False, None
     for step in range(config.LLM_MAX_STEPS):
         last = step == config.LLM_MAX_STEPS - 1
         if last:
             messages.append({"role": "user", "content": "[You've used many steps. Answer now with what you have.]"})
-        resp = await llm.chat(messages, None if last else schemas, max_tokens=config.LLM_REPLY_TOKENS)
+        try:
+            resp = await llm.chat(messages, None if last else schemas, max_tokens=config.LLM_REPLY_TOKENS)
+        except Exception as e:  # noqa: BLE001 - the model server is down or timed out
+            if not (receipts or waiting):
+                raise  # nothing was changed: the front-end says the model couldn't be reached
+            # A tool already changed something (or asked for an OK). Losing that with the failed request
+            # would leave the user to repeat it, so the turn ends here with what the code knows was done.
+            failure = f"{e.__class__.__name__}: {e}"
+            print(f"[agent] the model failed after a tool ran: {failure[:300]}")
+            db.audit("model:error", text[:200], failure[:300], ok=False, conversation=ctx.conversation,
+                     actor=ctx.speaker)
+            reply, truncated = "", False
+            break
         if not resp.tool_calls:
             faked = _strip_receipts(resp.content) != (resp.content or "").rstrip()
             reply, truncated = _ECHO.sub("", _strip_receipts(resp.content)), resp.truncated
@@ -373,11 +455,14 @@ async def _chat(text: str, ctx: ToolContext) -> str:
         reply += " … (cut off: ask me to continue)"
     fallback = "Done." if receipts else "That's waiting for your OK." if waiting else \
         "Hmm, I didn't get an answer together. Could you try again?"
-    reply = await style.finish(ctx.mode, reply or fallback)
+    # A mode's finisher may need the model too, so it's skipped when the model just failed.
+    reply = fallback if failure else await style.finish(ctx.mode, reply or fallback)
     # Ground truth from the code, not the model: what was actually changed this turn.
     # "-# " renders as small grey subtext in Discord.
     if receipts or waiting:
         reply += "\n" + "\n".join([f"-# ✔ {r}" for r in receipts] + [f"-# ⏳ {w}" for w in waiting])
+        if failure:
+            reply += "\n" + _MODEL_FAILED.format(error=failure.split(":")[0])
     elif schemas and not _PRELOGGED.match(text) and (_CLAIM.search(reply) or (wants_action(text) and _CLAIM_WEAK.search(reply))):
         reply += "\n" + _UNSAVED  # it still claims a change no tool made: say so rather than let it stand
     db.add_message("user", text if ctx.is_owner else f"({ctx.speaker or 'someone'} says) {text}", ctx.conversation)
@@ -394,6 +479,11 @@ def describe_budget(ctx: ToolContext | None = None) -> str:
     """Where the context window goes (for !status)."""
     ctx = ctx or ToolContext()
     tools = REGISTRY.available(ctx)
-    t = llm.tokens(json.dumps([x.schema() for x in tools]))
+    schemas = [x.schema() for x in tools]
+    t = llm.tokens(json.dumps(schemas))
+    tool_skills = {x.skill for x in tools}
+    cut = llm.tokens(system_prompt(ctx, tool_skills)) - llm.tokens(system_prompt(ctx, tool_skills, _system_room(schemas)))
     return (f"context {config.LLM_CONTEXT} tokens: ~{t} for {len(tools)} tools, "
-            f"{config.LLM_REPLY_TOKENS} reserved for the reply, the rest for instructions, memory and history")
+            f"{config.LLM_REPLY_TOKENS} reserved for the reply, the rest for instructions, memory and history"
+            + (f"; skill guides shortened by ~{cut} tokens to keep room for the last exchange "
+               f"(raise LLM_CONTEXT or turn off skills to keep them whole)" if cut > 0 else ""))

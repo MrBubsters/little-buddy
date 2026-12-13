@@ -64,6 +64,10 @@ short descriptions and a handful of parameters. Prefer one flexible tool over th
 Use `enabled=` so tools only appear when they can work, or turn whole skills off with
 `SKILLS_DISABLED`. On bigger hardware, raise `LLM_CONTEXT` and the budget grows to fit.
 
+Put the most important lines of a `GUIDE` first. When the context is too small for everything, room is
+kept for the previous exchange of the chat and the guides are shortened from the end, a line at a time
+and about evenly across skills. `!status` says when that happens.
+
 ## Testing
 
 `tests/test_core.py` runs the engine with a scripted fake model; copy its `FakeLLM` pattern for
