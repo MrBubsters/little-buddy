@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the `opencode` CLI in tests: emits the JSON events `opencode run --format json` prints.
 
-FAKE_OPENCODE picks the scenario: ok (default) | auth | denied | expensive | big.
+FAKE_OPENCODE picks the scenario: ok (default) | auth | denied | expensive | big | review.
 FAKE_OPENCODE_LOG, if set, gets one JSON line per invocation with argv, cwd and the stdin prompt.
 """
 import json
@@ -58,6 +58,11 @@ if scenario == "exit1":
     emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg, "text": "README updated and PR opened."}})
     step_finish(0.02)
     sys.exit(1)
+if scenario == "review":
+    emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg,
+          "text": "Verdict: changes requested\n\n1. `nav.py:12`: water tiles are never marked blocked."}})
+    step_finish(0.03)
+    sys.exit(0)
 emit({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": msg,
       "text": "Docs updated and pushed; opened https://github.com/MrBubsters/demo/pull/8."}})
 step_finish(0.02)

@@ -201,6 +201,28 @@ AGENT_TIERS = _tiers(os.getenv("AGENT_TIERS", "standard=claude:sonnet,strong=cla
 if HARNESS_MODEL:
     AGENT_TIERS.setdefault("local", ("opencode", HARNESS_MODEL))
 AGENT_DEFAULT_TIER = os.getenv("AGENT_DEFAULT_TIER", "") or ("standard" if "standard" in AGENT_TIERS else next(iter(AGENT_TIERS)))
+
+
+def _reviewers(spec: str) -> list[tuple[str, str]]:
+    """"cheap,opencode:openai/gpt-6" -> [(backend, model), ...]: tier names or backend:model, duplicates dropped."""
+    out = []
+    for part in spec.split(","):
+        part = part.strip()
+        backend, _, model = part.partition(":")
+        pick = AGENT_TIERS.get(part) or ((backend, model.strip()) if backend in ("claude", "opencode") and model.strip()
+                                         else None)
+        if pick and pick not in out:
+            out.append(pick)
+    return out
+
+
+# Second-opinion reviewers: after a worker opens or updates a ticket PR, each of these models reviews it read-only
+# and the review is posted on the PR and in the ticket's thread. Tier names or backend:model (e.g.
+# "opencode:openai/gpt-6,opencode:google/gemini-3-pro"). A reviewer never reviews a PR its own model wrote.
+# Empty = no reviews.
+AGENT_REVIEWERS = _reviewers(os.getenv("AGENT_REVIEWERS", ""))
+AGENT_REVIEW_BUDGET_USD = float(os.getenv("AGENT_REVIEW_BUDGET_USD", "1"))  # per review
+AGENT_REVIEW_COMMENT = _bool("AGENT_REVIEW_COMMENT", "true")  # also post each review as a PR comment
 AGENT_MAX_BUDGET_USD = float(os.getenv("AGENT_MAX_BUDGET_USD", "5"))        # per run (--max-budget-usd)
 AGENT_MONTHLY_BUDGET_USD = float(os.getenv("AGENT_MONTHLY_BUDGET_USD", "50"))  # sum of recorded run costs
 AGENT_MAX_CONCURRENT = int(os.getenv("AGENT_MAX_CONCURRENT", "1"))

@@ -180,6 +180,12 @@ def continue_ticket(ticket: int, message: Annotated[str, "Next instruction or an
     return runner.continue_task(ticket, message)
 
 
+@tool(writes=True, owner_only=True, enabled=_enabled, aliases=_TICKET_ALIASES)
+def address_review(ticket: int) -> str:
+    """Have a ticket's worker act on the second-opinion review(s) of its PR, on the same branch."""
+    return runner.address_review(int(ticket))
+
+
 def _pr_line(t: dict) -> str:
     import json
     try:
@@ -317,6 +323,8 @@ _THREAD_INTENTS = (
     (re.compile(r"(?:please\s+)?(?:close|reject|decline)(?: (?:the|this))?(?: pr| pull request)\W*", re.I), "close"),
     (re.compile(r"(?:please\s+)?(?:discard|scrap|throw (?:it|this) away|delete (?:the |this )?branch|bin it|"
                 r"drop (?:it|this))(?: (?:it|this|the branch|everything))?\W*", re.I), "discard"),
+    (re.compile(r"(?:please\s+)?(?:address|fix|handle|apply|act on)(?: (?:the|this|that|those|its))?(?: second[- ]opinion)?"
+                r" (?:review|reviews|review comments|review findings|findings)\W*", re.I), "review"),
     (re.compile(r"(?:please\s+)?(?:cancel|stop|abort|halt|kill)(?: (?:it|this|the run|the ticket))?\W*", re.I), "cancel"),
     (re.compile(r"(?:(?:ok|okay|great|thanks|thank you|cool|perfect)[\s,.!]+)*(?:please\s+)?"
                 r"(?:(?:archive|close|hide|tidy up|clean up|put away)(?: (?:the|this|this ticket'?s?))? thread|"
@@ -353,6 +361,9 @@ async def thread_message(thread_id: int, text: str, ctx: ToolContext) -> str | N
         from core.tools import REGISTRY
         name = {"merge": "merge_pr", "close": "close_pr", "discard": "discard_ticket"}[intent]
         return await REGISTRY.run(name, {"ticket": n}, ctx)
+    if intent == "review" and store.latest_reviews(n) and t["status"] not in store.TASK_ACTIVE:
+        out = runner.address_review(n)
+        return out if out.startswith("Error") else f"▶️ {out} I'll report back here."
     if t["status"] in store.TASK_ACTIVE:
         return (f"⏳ Ticket #{n} is still {t['status']}, so I can't pass that on yet. Send it again when the run "
                 f"finishes, or say `cancel` to stop it.")
