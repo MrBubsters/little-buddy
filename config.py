@@ -232,7 +232,11 @@ def _reviewers(spec: str) -> list[tuple[str, str]]:
 # "opencode:openai/gpt-6,opencode:google/gemini-3-pro"). A reviewer never reviews a PR its own model wrote.
 # Empty = no reviews.
 AGENT_REVIEWERS = _reviewers(os.getenv("AGENT_REVIEWERS", ""))
-AGENT_REVIEW_BUDGET_USD = float(os.getenv("AGENT_REVIEW_BUDGET_USD", "1"))  # per review
+# A review's spend cap grows with the PR: AGENT_REVIEW_BUDGET_USD for the smallest one, plus
+# AGENT_REVIEW_BUDGET_PER_1K_LINES_USD for every 1,000 lines the PR adds or removes, up to AGENT_REVIEW_BUDGET_MAX_USD.
+AGENT_REVIEW_BUDGET_USD = float(os.getenv("AGENT_REVIEW_BUDGET_USD", "1"))
+AGENT_REVIEW_BUDGET_PER_1K_LINES_USD = float(os.getenv("AGENT_REVIEW_BUDGET_PER_1K_LINES_USD", "2"))  # 0 = flat cap
+AGENT_REVIEW_BUDGET_MAX_USD = float(os.getenv("AGENT_REVIEW_BUDGET_MAX_USD", "8"))
 AGENT_REVIEW_COMMENT = _bool("AGENT_REVIEW_COMMENT", "true")  # also post each review as a PR comment
 # Before a review: install the checkout's dependencies and run the repository's checks, for the reviewer to use.
 AGENT_REVIEW_SETUP = _bool("AGENT_REVIEW_SETUP", "true")
