@@ -1,5 +1,6 @@
 """All settings, read from `.env`. Every option is documented in `.env.example`."""
 import os
+import re
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -13,6 +14,16 @@ def _bool(name: str, default: str = "false") -> bool:
 
 def _list(name: str, default: str = "") -> list[str]:
     return [x.strip().lower() for x in os.getenv(name, default).split(",") if x.strip()]
+
+
+def _time(name: str, default: str) -> str:
+    """A time-of-day setting as zero-padded 24h 'HH:MM' ('8:00' is read as '08:00'). Anything else stops
+    start-up: a time that can't be read would otherwise switch its feature off without a word."""
+    raw = (os.getenv(name) or default).strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        raise ValueError(f"{name} must be a 24h time of day like 08:00 or 14:30, not {raw!r}")
+    return f"{int(m[1]):02d}:{m[2]}"
 
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -122,7 +133,7 @@ ALLOWED_GUILD_ID = int(os.getenv("ALLOWED_GUILD_ID") or 0)
 
 # --- Schedule / planner ---------------------------------------------------------------------
 TZ = ZoneInfo(os.getenv("TIMEZONE", "UTC"))
-DIGEST_TIME = os.getenv("DIGEST_TIME", "08:00")  # HH:MM local time
+DIGEST_TIME = _time("DIGEST_TIME", "08:00")  # HH:MM local time
 REMIND_LEAD_MINUTES = int(os.getenv("REMIND_LEAD_MINUTES", "30"))
 # Days work items are shown. On other days work is hidden from digests/agenda and
 # work reminders are postponed to the next work day at DIGEST_TIME.
@@ -131,8 +142,8 @@ WORK_DAYS = os.getenv("WORK_DAYS", "mon,tue,wed,thu,fri")
 GCAL_WORK_KEYWORDS = _list("GCAL_WORK_KEYWORDS")
 
 # Work check-in: asks what you got done, nags until you answer.
-WORK_CHECKIN_TIME = os.getenv("WORK_CHECKIN_TIME", "14:30")
-WORK_CHECKIN_UNTIL = os.getenv("WORK_CHECKIN_UNTIL", "18:00")
+WORK_CHECKIN_TIME = _time("WORK_CHECKIN_TIME", "14:30")
+WORK_CHECKIN_UNTIL = _time("WORK_CHECKIN_UNTIL", "18:00")
 WORK_CHECKIN_NAG_MINUTES = int(os.getenv("WORK_CHECKIN_NAG_MINUTES", "30"))
 WORK_CHECKIN_DAYS = os.getenv("WORK_CHECKIN_DAYS", "mon,tue,wed,thu,fri")
 

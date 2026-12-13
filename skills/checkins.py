@@ -66,7 +66,7 @@ def is_done(c: Checkin) -> bool:
 
 def in_window(c: Checkin, n: datetime | None = None) -> bool:
     n = n or db.now()
-    return n.weekday() in c.days and c.start <= n.strftime("%H:%M") < c.until
+    return n.weekday() in c.days and db.time_of_day(c.start) <= n.time() < db.time_of_day(c.until)
 
 
 def asked_today(c: Checkin) -> bool:
@@ -124,7 +124,7 @@ def skip_today() -> list[Checkin]:
     n = db.now()
     skipped = []
     for c in CHECKINS:
-        if n.weekday() in c.days and not is_done(c) and n.strftime("%H:%M") < c.until:
+        if n.weekday() in c.days and not is_done(c) and n.time() < db.time_of_day(c.until):
             db.set_meta(_key(c, "done"), _today())
             skipped.append(c)
     return skipped

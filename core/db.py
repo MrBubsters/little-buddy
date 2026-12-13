@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import config
 
@@ -334,8 +334,25 @@ def parse_days(spec: str) -> tuple[int, ...]:
     return tuple(DAY_NAMES.index(d.strip()[:3].lower()) for d in spec.split(",") if d.strip())
 
 
-def shift(dt: datetime, rec: str) -> datetime | None:
-    """Next occurrence of `dt` for a recurrence rule (see RECURRENCES)."""
+def time_of_day(spec: str) -> time:
+    """'HH:MM' (or 'H:MM') as a time, so times of day are compared as times and not as text."""
+    hour, minute = spec.split(":")
+    return time(int(hour), int(minute))
+
+
+def resolve_anchor_day(dt: datetime, stored: int | None = None) -> int:
+    """The day of month a monthly or yearly series is set for. `stored` is kept while `dt` is still that day
+    (or the month's last day standing in for it); once the date has been moved elsewhere, `dt`'s own day counts."""
+    if stored and dt.day == min(stored, calendar.monthrange(dt.year, dt.month)[1]):
+        return stored
+    return dt.day
+
+
+def shift(dt: datetime, rec: str, anchor_day: int | None = None) -> datetime | None:
+    """Next occurrence of `dt` for a recurrence rule (see RECURRENCES).
+
+    Monthly and yearly rules land on `anchor_day` (the day of month the series was set for; `dt`'s own when
+    omitted), or on the month's last day when it is shorter: Jan 31 -> Feb 28 -> Mar 31."""
     if rec == "hourly":
         return dt + timedelta(hours=1)
     if rec == "daily":
@@ -347,14 +364,9 @@ def shift(dt: datetime, rec: str) -> datetime | None:
         while dt.weekday() >= 5:
             dt += timedelta(days=1)
         return dt
-    if rec == "monthly":
-        y, m = dt.year + dt.month // 12, dt.month % 12 + 1
-        return dt.replace(year=y, month=m, day=min(dt.day, calendar.monthrange(y, m)[1]))
-    if rec == "yearly":
-        try:
-            return dt.replace(year=dt.year + 1)
-        except ValueError:  # Feb 29
-            return dt.replace(year=dt.year + 1, day=28)
+    if rec in ("monthly", "yearly"):
+        y, m = (dt.year + dt.month // 12, dt.month % 12 + 1) if rec == "monthly" else (dt.year + 1, dt.month)
+        return dt.replace(year=y, month=m, day=min(anchor_day or dt.day, calendar.monthrange(y, m)[1]))
     return None
 
 

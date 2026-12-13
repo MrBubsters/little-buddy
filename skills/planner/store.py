@@ -34,6 +34,10 @@ db.add_column("items", "done_at", "TEXT")
 db.add_column("items", "end_at", "TEXT")  # when a synced event ends; NULL = treated as ending at due_at
 conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_gcal ON items(gcal_id)")
 conn.commit()
+# A reminder held back to a later time (work items on a day off). remind_at stays the item's own reminder
+# time, which is what the next occurrence of a recurring item is worked out from.
+db.add_column("items", "postponed_until", "TEXT")
+db.add_column("items", "anchor_day", "INTEGER")  # day of month a monthly/yearly item was set for (see db.shift)
 
 WORK_DAYS = set(db.parse_days(config.WORK_DAYS))
 
@@ -111,20 +115,57 @@ def update_item(item_id: int, **fields) -> dict | None:
     return get_item(item_id)
 
 
-def roll_forward(item: dict) -> dict:
-    """Move a recurring item to its next occurrence in the future."""
+def _next_occurrence(item: dict, due: datetime | None, remind: datetime | None,
+                     anchor: int) -> tuple[datetime | None, datetime | None]:
+    """(due, remind) one occurrence later. The reminder keeps its lead before the due time (one set for
+    after the due time was for that occurrence only: the next gets the default); an item with only a
+    reminder recurs on the reminder itself."""
+    if not due:
+        return None, db.shift(remind, item["recurrence"], anchor)
+    later = db.shift(due, item["recurrence"], anchor)
+    if not remind:
+        return later, None
+    return later, later - (due - remind) if remind <= due else _default_remind(later, item["kind"])
+
+
+def _is_superseded(item: dict, due: datetime | None, remind: datetime | None, anchor: int, cur: datetime) -> bool:
+    """Has this occurrence of a recurring item given way to the next one? An event does once it has started.
+    Anything else stays current (and shows as overdue) until the day of its next occurrence begins, or that
+    occurrence's reminder comes up, whichever is first."""
+    if not (due or remind) or (remind and remind > cur):
+        return False
+    if due and item["kind"] == "event":
+        return due < cur
+    next_due, next_remind = _next_occurrence(item, due, remind, anchor)
+    starts = [next_due.replace(hour=0, minute=0)] if next_due else []
+    return min(starts + ([next_remind] if next_remind else [])) <= cur
+
+
+def roll_forward(item: dict, is_finished: bool = True) -> dict:
+    """Move a recurring item on to the occurrence that is current now: the one after this one when
+    `is_finished` (it was completed, or its reminder was all there is to it), and past every occurrence
+    that has already given way to a later one (see _is_superseded)."""
     due, remind = parse(item["due_at"]), parse(item["remind_at"])
-    rec, cur = item["recurrence"], now()
-    while True:
-        due = db.shift(due, rec) if due else None
-        remind = db.shift(remind, rec) if remind else None
-        anchor = remind or due
-        if anchor is None or anchor > cur:
-            break
-    conn.execute("UPDATE items SET due_at=?, remind_at=?, reminded=0 WHERE id=?",
-                 (fmt(due), fmt(remind), item["id"]))
+    if not (due or remind) or item["recurrence"] not in RECURRENCES[1:]:
+        return item
+    cur = now()
+    anchor = db.resolve_anchor_day(due or remind, item.get("anchor_day"))
+    is_moved = False
+    while is_finished or _is_superseded(item, due, remind, anchor, cur):
+        due, remind = _next_occurrence(item, due, remind, anchor)
+        is_finished, is_moved = False, True
+    if not is_moved:
+        return item
+    conn.execute("UPDATE items SET due_at=?, remind_at=?, reminded=0, postponed_until=NULL, anchor_day=? WHERE id=?",
+                 (fmt(due), fmt(remind), anchor, item["id"]))
     conn.commit()
     return get_item(item["id"])
+
+
+def roll_passed() -> None:
+    """Move every open recurring item whose occurrence has passed on to its current one (run every tick)."""
+    for row in conn.execute("SELECT * FROM items WHERE done=0 AND deleted_at IS NULL AND recurrence<>'none'").fetchall():
+        roll_forward(dict(row), is_finished=False)
 
 
 def complete_item(item_id: int) -> dict | None:
@@ -285,22 +326,27 @@ def list_items(days_ahead: int = 7, category: str | None = None, include_done=Fa
 
 def due_reminders() -> list[dict]:
     rows = conn.execute(
-        "SELECT * FROM items WHERE done=0 AND deleted_at IS NULL AND reminded=0 AND remind_at IS NOT NULL AND remind_at <= ?",
-        (fmt(now()),),
+        "SELECT * FROM items WHERE done=0 AND deleted_at IS NULL AND reminded=0 AND remind_at IS NOT NULL AND remind_at <= ?"
+        " AND (postponed_until IS NULL OR postponed_until <= ?)",
+        (fmt(now()), fmt(now())),
     )
     return [dict(r) for r in rows]
 
 
 def postpone_reminder(item: dict, until: datetime) -> None:
-    conn.execute("UPDATE items SET remind_at=? WHERE id=?", (fmt(until), item["id"]))
+    """Hold an item's reminder back until `until`. remind_at is left alone: for a recurring item it is what
+    the next occurrence's reminder is worked out from."""
+    conn.execute("UPDATE items SET postponed_until=? WHERE id=?", (fmt(until), item["id"]))
     conn.commit()
 
 
 def mark_reminded(item: dict) -> None:
-    if item["recurrence"] != "none":
+    """Record that the current occurrence's reminder went out. A dated recurring item keeps its due date
+    until it is completed or passes (see roll_forward); one that is only a reminder moves on to its next ping."""
+    if item["recurrence"] != "none" and not item["due_at"]:
         roll_forward(item)
     else:
-        conn.execute("UPDATE items SET reminded=1 WHERE id=?", (item["id"],))
+        conn.execute("UPDATE items SET reminded=1, postponed_until=NULL WHERE id=?", (item["id"],))
         conn.commit()
 
 
@@ -318,8 +364,9 @@ def describe(item: dict) -> str:
         s += " 📆"
     # Show the ping time when it isn't simply the default lead before the due time.
     due = parse(item["due_at"])
-    if item.get("remind_at") and not item.get("reminded") and fmt(_default_remind(due, item["kind"])) != item["remind_at"]:
-        s += f" ⏰ {pretty(item['remind_at'])}"
+    ping = max(item["remind_at"], item.get("postponed_until") or "") if item.get("remind_at") else None
+    if ping and not item.get("reminded") and fmt(_default_remind(due, item["kind"])) != ping:
+        s += f" ⏰ {pretty(ping)}"
     if item["recurrence"] != "none":
         s += f" (repeats {item['recurrence']})"
     if item["done"]:

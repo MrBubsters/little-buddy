@@ -769,6 +769,7 @@ async def on_tick():
             # Said once, then at a growing interval (up to hourly) instead of every few minutes.
             print(f"[gcal] sync failed (next try in {gcal.retry_minutes():.0f} min): {e!r}"[:400])
 
+    store.roll_passed()  # recurring items move on first, so a reminder is for the occurrence that is current now
     for it in store.due_reminders():
         if it["category"] == "work" and not store.is_work_day():
             store.postpone_reminder(it, store.next_work_start())  # no work pings on days off
@@ -780,7 +781,7 @@ async def on_tick():
 
     n = db.now()
     today = n.strftime("%Y-%m-%d")
-    if n.strftime("%H:%M") >= config.DIGEST_TIME and db.get_meta("last_digest") != today:
+    if n.time() >= db.time_of_day(config.DIGEST_TIME) and db.get_meta("last_digest") != today:
         db.set_meta("last_digest", today)
         await digest()
 
