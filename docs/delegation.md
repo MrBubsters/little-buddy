@@ -74,7 +74,7 @@ cd ~/minecraft-ai && echo "say hi" | ~/.local/bin/claude -p --output-format json
 | "how's the pathfinding fix going?" | The model answers from `ticket_status`. |
 | `!continue 3 also add a test for the lava case` | A follow-up run that resumes the same Claude session. |
 | `!cancel 3` | Stops a queued or running ticket. |
-| `!close 3` | Removes the worktree (merged PRs do this on their own; the branch stays on GitHub). |
+| `!close 3` | Removes the worktree (merged PRs do this on their own; the branch stays on GitHub). A worktree with uncommitted work is left alone unless you say `!close 3 force`. |
 | `!prs` | Checks ticket PRs on GitHub now: merged, closed or reopened ones update their ticket. |
 | "have GPT write the docs for..." / "use opus for this one" | `worker=cheap` / `worker=strong`. Otherwise the assistant picks: cheap for docs, summaries and small changes, standard for ordinary fixes and features. |
 
@@ -87,6 +87,9 @@ tickets, the bot checks each ticket PR with `gh` and posts what changed:
 - closed without merging → `pr_closed` 🚫 (the worktree stays, so `!continue` still works);
 - reopened → back to `awaiting_review`.
 
+A ticket that has a PR keeps following it when a later run fails or is stopped: the message says the run
+failed, the ticket stays `awaiting_review` (or `pr_closed`) and Merge / Close PR stay on offer.
+
 `!prs` checks right away and lists the tickets still waiting on a PR.
 
 **Branches and PRs.** Each ticket works on `agent/<ticket>-<gist-of-the-objective>` (for example
@@ -96,8 +99,9 @@ how to follow up. The agent writes the title (short, imperative) and the Summary
 sections below the header.
 
 **Interruptions.** A run cut short by a network, TLS or provider error is resumed on its own
-up to `AGENT_AUTO_RETRIES` times (default 1): the agent is told to check the worktree and continue, with
-its session resumed. You see one "interrupted, retrying" message and then the normal result.
+up to `AGENT_AUTO_RETRIES` times (default 1) per instruction: the agent is told to check the worktree and
+continue what it was doing (a follow-up continues the follow-up), with its session resumed. You see one
+"interrupted, retrying" message and then the normal result.
 
 Tickets are deliberately not called tasks: planner to-dos are "tasks"/"items" (#30), coding tickets are
 "tickets" (#3), and scheduled jobs are "jobs". The model is told to ask when a number is ambiguous.

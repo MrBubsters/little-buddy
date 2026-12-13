@@ -527,9 +527,10 @@ def _continue_cmd(args: str, ctx) -> str:
     return runner.continue_task(_num(n), rest) if _num(n) and rest.strip() else "Usage: `!continue <number> <message>`"
 
 
-@command("!close", "remove a finished ticket's worktree: `!close <n>`")
+@command("!close", "remove a finished ticket's worktree: `!close <n>` (`!close <n> force` if it has uncommitted work)")
 async def _close_cmd(args: str, ctx) -> str:
-    return await runner.close(_num(args)) if _num(args) else "Usage: `!close <number>`"
+    n, _, rest = args.strip().partition(" ")
+    return await runner.close(_num(n), force=rest.strip().lower() == "force") if _num(n) else "Usage: `!close <number>`"
 
 
 async def _gated(name: str, args: str, ctx) -> str:

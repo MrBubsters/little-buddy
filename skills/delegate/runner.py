@@ -99,9 +99,9 @@ final message instead of changing the code.
 RETRY_MARK = "[auto-retry"
 RETRY_PROMPT = """{mark} {n}] The previous attempt was interrupted by a transient error ({error}); nothing you did is \
 lost. Check the worktree's current state (git status, git log, the files you changed), then continue from where it \
-stopped until the original objective is complete and reported as usual. Original objective:
+stopped until the interrupted instruction is carried out and reported as usual. The interrupted instruction:
 
-{objective}"""
+{instruction}"""
 
 
 async def _notify(task: dict, text: str, **opts):
@@ -414,7 +414,7 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
     if store.is_new_project(task) or store.is_report(task):
         pr = task["pr_url"]
     else:
-        pr = store.pr_url(o.text) or task["pr_url"] or await _pr_for_branch(task)
+        pr = await _pr_for_branch(task) or task["pr_url"] or await _own_pr_in(task, o.text)
     if not o.ok and o.error_kind == "error" and o.text and pr:
         # The worker did the job (a PR exists) but exited non-zero, e.g. after provider rate-limit retries.
         o.ok, o.error_kind = True, None
@@ -425,28 +425,31 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
                      result=o.text, error=o.error_kind)
     if o.ok:
         status = "awaiting_review" if pr else "completed"
+    elif pr:  # the run failed, the PR is still there: the ticket keeps following it, the failure is on the run
+        status = "pr_closed" if await pr_state(pr) == "CLOSED" else "awaiting_review"
     else:
-        status = "cancelled" if o.error_kind == "stopped" else "failed"
+        status = run_status
+    outcome = status if o.ok else run_status
     store.update_task(task["id"], status=status, session_id=o.session_id or task["session_id"], pr_url=pr,
                       summary=o.text[:4000], cost_usd=(task["cost_usd"] or 0) + o.cost_usd)
     print(f"[delegate] ticket #{task['id']} run #{run['id']} {run_status}: {o.turns} turns, {o.tools} tools, "
           f"${o.cost_usd:.2f}, exit {o.exit_code}, error={o.error_kind}, pr={pr}")
     try:
-        payload = await _collect(store.get_task(task["id"]), run, o, status, pr)
+        payload = await _collect(store.get_task(task["id"]), run, o, outcome, pr)
     except Exception as e:  # noqa: BLE001 - bookkeeping must never hide the result from the owner
         print(f"[delegate] couldn't collect artifacts for run #{run['id']}: {e!r}")
         payload = {}
     store.update_run(run["id"], artifacts=payload.get("artifacts"), payload=json.dumps(payload, default=str))
-    db.audit(f"ticket:{status}", {"ticket": task["id"], "run": run["id"], "pr": pr, "cost_usd": o.cost_usd,
+    db.audit(f"ticket:{outcome}", {"ticket": task["id"], "run": run["id"], "pr": pr, "cost_usd": o.cost_usd,
                                   "diff": payload.get("diff_stats"), "artifacts": payload.get("artifacts")},
              o.text[:500], ok=o.ok)
     if pr and o.ok:
         await _ensure_pr_body(store.get_task(task["id"]), pr)
-    if status == "failed" and o.error_kind == "transient":  # not auth, budget or credits: those need a human
-        used = sum(1 for r in store.task_runs(task["id"]) if r["prompt"].startswith(RETRY_MARK))
+    if run_status == "failed" and o.error_kind == "transient":  # not auth, budget or credits: those need a human
+        used, instruction = _retries_of(task, run)
         if used < config.AGENT_AUTO_RETRIES:
             store.add_run(task["id"], RETRY_PROMPT.format(mark=RETRY_MARK, n=used + 1, error=o.text[:200].strip(),
-                                                          objective=task["objective"]))
+                                                          instruction=instruction))
             store.update_task(task["id"], status="queued")
             await _notify(task, f"⚠️ Ticket #{task['id']} ({task['repository']}) was interrupted: {o.text[:300].strip()}\n"
                                 f"Retrying automatically ({used + 1}/{config.AGENT_AUTO_RETRIES}) within 30 seconds.")
@@ -455,8 +458,38 @@ async def _finish(task: dict, run: dict, o: claude_code.Outcome, live: dict) -> 
     if store.is_report(task) and status != "failed":
         await _drop_report_checkout(task)  # nothing in it is kept; a follow-up checks it out again
     await _notify(task, _report(task, o, live, payload), actions=next_actions(task))
-    if task["status"] == "awaiting_review" and not store.is_report(task):
+    if o.ok and task["status"] == "awaiting_review" and not store.is_report(task):
         start_reviews(task)
+
+
+def _retries_of(task: dict, run: dict) -> tuple[int, str]:
+    """(automatic retries in a row ending with this run, the instruction they retry). Earlier instructions'
+    retries don't count, and a retried follow-up continues the follow-up, not the ticket's first objective."""
+    used = 0
+    for r in reversed(store.task_runs(task["id"])):
+        if r["id"] > run["id"] or store.reviewer_of(r):
+            continue
+        if not r["prompt"].startswith(RETRY_MARK):
+            return used, r["prompt"]
+        used += 1
+    return used, task["objective"]
+
+
+async def _own_pr_in(task: dict, text: str) -> str | None:
+    """A PR link in the worker's summary, only when GitHub says its head is the ticket's branch: summaries also
+    quote related PRs, which are not the ticket's to merge, close or retitle."""
+    if not task.get("branch"):
+        return None
+    for url in list(dict.fromkeys(m[0] for m in _PR_PARTS.finditer(text or "")))[:5]:
+        if await _pr_head_branch(url) == task["branch"]:
+            return url
+    return None
+
+
+async def _pr_head_branch(url: str) -> str | None:
+    """The branch a PR was opened from; None when gh can't tell (offline, no access)."""
+    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "headRefName", "--jq", ".headRefName")
+    return out.strip() or None if out else None
 
 
 async def _drop_report_checkout(task: dict) -> None:
@@ -475,6 +508,9 @@ def next_actions(t: dict) -> list[dict]:
                 {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"},
                 {"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"}]
     out = []
+    if t["status"] in ("failed", "cancelled") and t["pr_url"]:  # its PR may well be open: discarding isn't the only way on
+        out += [{"label": "Merge PR", "tool": "merge_pr", "args": {"ticket": t["id"]}, "style": "success"},
+                {"label": "Close PR", "tool": "close_pr", "args": {"ticket": t["id"]}, "style": "secondary"}]
     if (t["status"] in ("completed", "failed", "cancelled", "pr_closed") and not store.is_new_project(t)
             and t["worktree"] and t.get("branch")):
         out.append({"label": "Discard branch", "tool": "discard_ticket", "args": {"ticket": t["id"]}, "style": "danger"})
@@ -492,9 +528,12 @@ def _report(t: dict, o: claude_code.Outcome, live: dict, payload: dict | None = 
         done_word = f"finished; the project is at `{t['worktree']}` (no remote yet)"
     else:
         done_word = f"finished without a PR. If it's asking something, answer with `!continue {t['id']} <answer>`"
+    outcome = t["status"] if o.ok else "cancelled" if o.error_kind == "stopped" else "failed"
     word = {"awaiting_review": "done, PR ready for review", "completed": done_word,
-            "failed": "failed", "cancelled": "stopped"}[t["status"]]
-    icon = "📋" if report and t["status"] == "completed" else store.ICONS[t["status"]]
+            "failed": "failed", "cancelled": "stopped"}[outcome]
+    if outcome != t["status"]:  # the run didn't finish, but the ticket still has its PR
+        word += "; its PR is unchanged and still followed"
+    icon = "📋" if report and outcome == "completed" else store.ICONS[outcome]
     head = f"{icon} Ticket #{t['id']} ({t['repository']}, {t['tier']}: {t['model']}) {word}"
     limit = 3500 if report else 1500  # a report is the answer itself; the message is split for Discord
     body = o.text if len(o.text) <= limit else o.text[:limit] + "… (`!ticket {}` has the rest)".format(t["id"])
@@ -607,8 +646,9 @@ async def cancel(task_id: int) -> str:
     return f"Cancelled ticket #{task_id} before it started."
 
 
-async def close(task_id: int) -> str:
-    """Remove the worktree (the branch and PR stay on GitHub) and mark the task closed."""
+async def close(task_id: int, force: bool = False) -> str:
+    """Remove the worktree (the branch and PR stay on GitHub) and mark the task closed. A worktree holding
+    uncommitted work is only removed with force: nothing else has a copy of it."""
     t = store.get_task(task_id)
     if not t:
         return f"Error: no ticket #{task_id}."
@@ -618,6 +658,18 @@ async def close(task_id: int) -> str:
         store.update_task(task_id, status="closed")
         return f"Closed ticket #{task_id}; the project folder {t['worktree']} is kept."
     if t["worktree"] and os.path.isdir(t["worktree"]):
+        if not force and not store.is_report(t):  # a report's checkout holds nothing that is kept anyway
+            try:
+                changes = await _git(t["worktree"], "status", "--porcelain")
+                dirty = [x.split(maxsplit=1)[-1] for x in changes.splitlines() if x.strip()]
+            except RuntimeError as e:
+                return (f"Error: couldn't check ticket #{task_id}'s worktree for uncommitted work, so it was left "
+                        f"alone: {e}. `!close {task_id} force` removes it anyway.")
+            if dirty:
+                shown = ", ".join(f"`{x}`" for x in dirty[:5]) + (" …" if len(dirty) > 5 else "")
+                return (f"Error: ticket #{task_id}'s worktree has uncommitted work in {len(dirty)} file(s) ({shown}), "
+                        f"so it was left alone. `!continue {task_id} commit and push your work` keeps it; "
+                        f"`!close {task_id} force` removes the worktree and loses it.")
         try:
             await _git(config.AGENT_REPOS[t["repository"]], "worktree", "remove", "--force", t["worktree"])
         except (RuntimeError, KeyError) as e:
@@ -1023,6 +1075,9 @@ def address_review(task_id: int) -> str:
 
 # ---------- PR status ----------
 PR_STATES = {"OPEN": "awaiting_review", "MERGED": "merged", "CLOSED": "pr_closed"}
+# Tickets whose PR is followed: those waiting on it, and those left failed or cancelled with a PR (a run that
+# never started, a restart mid-run, tickets from before a failed follow-up kept its PR status).
+PR_FOLLOWED = (*store.TASK_PR, "failed", "cancelled")
 _last_pr_sync = 0.0
 
 
@@ -1089,7 +1144,7 @@ def pr_events(t: dict, old: dict | None, new: dict) -> list[str]:
 async def sync_prs(notify: bool = True) -> list[str]:
     """Bring tickets waiting on a PR in line with GitHub: merged / closed / reopened, new reviews and comments,
     CI turning red or green. Returns one line per change."""
-    tasks = [t for t in store.list_tasks(store.TASK_PR, limit=100) if t["pr_url"]]
+    tasks = [t for t in store.list_tasks(PR_FOLLOWED, limit=100) if t["pr_url"]]
     states = await asyncio.gather(*(pr_state(t["pr_url"]) for t in tasks))
     changes, per_ticket = [], []
     for t, state in zip(tasks, states):
