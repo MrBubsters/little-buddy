@@ -291,6 +291,44 @@ _DECIDE = ("[System check: your draft reply was discarded because no tool was ca
            "them when there are no calls; it must not claim anything was saved or changed.]")
 
 
+# A reply that gives up instead of answering: it asks what they meant, or says it doesn't know or can't look.
+_GAVE_UP = re.compile(
+    r"\bI(?:'m| am) not (?:sure|certain) (?:what|which|where|how|whether|if|about)\b"
+    r"|\bI (?:don't|do not) (?:know|have (?:access|enough|(?:the |any )?(?:information|details|context)))\b"
+    r"|\bI(?:'m| am) (?:not able|unable) to (?:find|check|see|access|look|tell|determine|answer)\b"
+    r"|\bI can(?:'t|not) (?:find|check|see|access|look|tell|determine|answer)\b"
+    r"|\b(?:could|can|would) you (?:please )?(?:clarify|be more specific|explain what you mean|provide more|"
+    r"give (?:me )?more|share more)\b"
+    r"|\b(?:more|additional) (?:context|details|information) (?:would|will) help\b", re.I)
+_HANDED_OFF = "I couldn't answer that myself, so I've passed it to a cloud model to look into. Its answer will be posted when it's done."
+
+
+def gave_up(reply: str) -> bool:
+    """True when a reply asks for clarification or says it can't find out, instead of answering."""
+    return not (reply or "").strip() or bool(_GAVE_UP.search(reply))
+
+
+async def _hand_off(text: str, messages: list[dict], schemas: list[dict], ctx: ToolContext,
+                    receipts: list[str], waiting: list[str]) -> bool:
+    """Let a skill's `unsure` hook take over a message the model gave up on. True if one did."""
+    for name, fn in skills.hooks("unsure"):
+        if not areas.allows(ctx.area, name):
+            continue
+        try:
+            call = await skills.call(fn, text, ctx)
+        except Exception as e:
+            print(f"[agent] {name}.unsure failed: {e!r}")
+            continue
+        if not call:
+            continue
+        print(f"[agent] the model gave up on {text[:60]!r}; {name} takes it with {call['name']}")
+        before = len(receipts) + len(waiting)
+        await _run_calls([{"id": "handoff_0", **call}], messages, schemas, ctx, receipts, waiting)
+        if len(receipts) + len(waiting) > before:
+            return True
+    return False
+
+
 def _strip_receipts(text: str) -> str:
     return _RECEIPT.sub("", text or "").rstrip()
 
@@ -451,6 +489,8 @@ async def _chat(text: str, ctx: ToolContext) -> str:
         called = True
         messages.append({"role": "assistant", "content": resp.content, "tool_calls": resp.tool_calls})
         await _run_calls(resp.tool_calls, messages, schemas, ctx, receipts, waiting)
+    if not (receipts or waiting) and gave_up(reply) and await _hand_off(text, messages, schemas, ctx, receipts, waiting):
+        reply, truncated = _HANDED_OFF, False
     if truncated and reply:
         reply += " … (cut off: ask me to continue)"
     fallback = "Done." if receipts else "That's waiting for your OK." if waiting else \
