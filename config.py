@@ -234,6 +234,8 @@ def _reviewers(spec: str) -> list[tuple[str, str]]:
 AGENT_REVIEWERS = _reviewers(os.getenv("AGENT_REVIEWERS", ""))
 AGENT_REVIEW_BUDGET_USD = float(os.getenv("AGENT_REVIEW_BUDGET_USD", "1"))  # per review
 AGENT_REVIEW_COMMENT = _bool("AGENT_REVIEW_COMMENT", "true")  # also post each review as a PR comment
+# Before a review: install the checkout's dependencies and run the repository's checks, for the reviewer to use.
+AGENT_REVIEW_SETUP = _bool("AGENT_REVIEW_SETUP", "true")
 AGENT_MAX_BUDGET_USD = float(os.getenv("AGENT_MAX_BUDGET_USD", "5"))        # per run (--max-budget-usd)
 AGENT_MONTHLY_BUDGET_USD = float(os.getenv("AGENT_MONTHLY_BUDGET_USD", "50"))  # sum of recorded run costs
 AGENT_MAX_CONCURRENT = int(os.getenv("AGENT_MAX_CONCURRENT", "1"))

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import tempfile
 import time
 from datetime import datetime
@@ -69,11 +70,13 @@ supporting detail (files, links, numbers). Keep it under 3000 characters; be con
 
 REVIEW_PROMPT = """You were started unattended by {owner}'s personal assistant to give a second opinion on a pull request \
 that {author} opened in "{repo}". The PR is {pr}.
-You are in a read-only, detached checkout of the PR's head commit ({head}); the base branch is {base}. This is a \
-REVIEW: do NOT edit or create files, commit, push, or comment on the PR yourself. {owner}'s assistant posts your \
-review for you, and nothing you write to disk is kept.
+You are in a throwaway, detached checkout of the PR's head commit ({head}); the base branch is {base}. This is a \
+REVIEW: do NOT edit, create or delete the repository's own files, commit, push, or comment on the PR yourself. \
+{owner}'s assistant posts your review for you, and the checkout is deleted afterwards.
 Look at the change with `git diff origin/{base}...HEAD` (or `gh pr diff {pr}`), read the surrounding code, and run \
-the tests or other read-only commands when that helps you judge it. It was made for this request:
+the tests or other commands when that helps you judge it. Commands that only write dependencies, caches or build \
+output (installing packages, running the tests, building) do not count as editing the repository.{prepared} \
+The PR was made for this request:
 > {objective}
 Check that it does what was asked, look for bugs, unhandled edge cases, security problems and missing tests, and \
 check it against the repository's CONTRIBUTING.md if there is one. Report only real problems, each with what goes \
@@ -89,6 +92,11 @@ about particular lines. If you found nothing, say so in one line.
 of the diff) and should be a line the PR adds or changes, or within 3 lines of one: GitHub only accepts comments \
 there, and others are moved into the summary. Each body stands on its own, in GitHub markdown. Don't repeat these \
 findings in the summary. With no line findings, the block is {{"comments": []}}."""
+
+REVIEW_PREPARED = """
+Before you started, {owner}'s assistant prepared this checkout and ran these commands in it, at this commit:
+{results}
+{advice}"""
 
 REVIEW_FOLLOWUP = """A second-opinion review of your pull request came back. Address each finding you agree with: \
 fix it, run the tests, commit and push to the same branch. For any finding you disagree with, say why in your \
@@ -326,7 +334,7 @@ async def _brief_extras(task: dict) -> str:
 # Commands the assistant will re-run itself after the worker, to report a pass/fail it has seen with its own
 # eyes. Anything else is left to the worker's own report: this text came through a language model.
 _SAFE_VERIFY = re.compile(
-    r"(?:python3?(?:\.\d+)? -m )?(?:pytest|unittest)(?: [\w./=:\[\],-]+)*"
+    r"(?:(?:\.venv/bin/)?python3?(?:\.\d+)? -m )?(?:pytest|unittest)(?: [\w./=:\[\],-]+)*"
     r"|(?:npm|pnpm|yarn|bun)(?: run)? (?:test|lint|typecheck|check|build)(?::[\w-]+)?(?: [\w./=:-]+)*"
     r"|(?:cargo|go) (?:test|build|vet|check|clippy)(?: [\w./=:-]+)*"
     r"|make (?:test|check|lint|build)|(?:ruff|mypy|tox|nox|eslint|tsc|pyright)(?: [\w./=:-]+)*")
@@ -339,23 +347,136 @@ async def _verify(task: dict, folder: str | None) -> dict | None:
     if not _SAFE_VERIFY.fullmatch(cmd):
         return {"command": cmd, "ran": False, "note": "not re-run by the assistant; see the worker's own report"}
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *shlex.split(cmd), cwd=task["worktree"], env=claude_code.environment(),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), config.AGENT_VERIFY_TIMEOUT)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return {"command": cmd, "ran": True, "passed": False, "exit_code": None,
-                    "note": f"timed out after {config.AGENT_VERIFY_TIMEOUT}s"}
+        exit_code, text = await _run_command(shlex.split(cmd), task["worktree"], config.AGENT_VERIFY_TIMEOUT)
     except (OSError, ValueError) as e:
         return {"command": cmd, "ran": False, "note": f"couldn't start: {e}"}
-    text = out.decode(errors="replace")
+    if exit_code is None:
+        return {"command": cmd, "ran": True, "passed": False, "exit_code": None,
+                "note": f"timed out after {config.AGENT_VERIFY_TIMEOUT}s"}
     if folder:
-        _write(folder, "test.log", f"$ {cmd}\n{text}\n[exit {proc.returncode}]\n")
-    tail = "\n".join(text.strip().splitlines()[-6:])[-600:]
-    return {"command": cmd, "ran": True, "passed": proc.returncode == 0, "exit_code": proc.returncode, "tail": tail}
+        _write(folder, "test.log", f"$ {cmd}\n{text}\n[exit {exit_code}]\n")
+    return {"command": cmd, "ran": True, "passed": exit_code == 0, "exit_code": exit_code, "tail": _tail(text)}
+
+
+def _tail(text: str) -> str:
+    return "\n".join(text.strip().splitlines()[-6:])[-600:]
+
+
+async def _run_command(argv: list[str], cwd: str, timeout: float) -> tuple[int | None, str]:
+    """Run a command in a checkout with the workers' environment: its exit code (None when it timed out and was
+    killed) and its combined output. Raises OSError when it can't be started."""
+    if not argv:
+        raise ValueError("empty command")
+    if not os.path.isabs(argv[0]) and os.path.dirname(argv[0]):  # .venv/bin/python: the checkout's, not the bot's
+        argv = [os.path.join(cwd, argv[0]), *argv[1:]]
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=claude_code.environment(), stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None, ""
+    return proc.returncode, out.decode(errors="replace")
+
+
+# ---------- a review's checkout: dependencies installed and the repository's checks run before the reviewer ----------
+# A fresh checkout holds only tracked files, so without this a reviewer can't run a test suite that needs an
+# install step, and it is told not to change the checkout. The first lockfile found decides the install.
+_NODE_INSTALLS = (("package-lock.json", ["npm", "ci", "--no-audit", "--no-fund"]),
+                  ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile"]),
+                  ("yarn.lock", ["yarn", "install", "--frozen-lockfile"]))
+_CHECKS_SECTION = re.compile(r"^#{1,6}[ \t]*Checks[ \t]*\n(?:(?!#|```)[^\n]*\n)*?```[^\n]*\n(.*?)^```", re.M | re.S)
+_MAX_REVIEW_CHECKS = 6
+
+
+def _install_commands(checkout: str) -> list[list[str]]:
+    """What installs the checkout's dependencies, from the files it has ([] when nothing says)."""
+    commands = [argv for lockfile, argv in _NODE_INSTALLS if os.path.isfile(os.path.join(checkout, lockfile))][:1]
+    if os.path.isfile(os.path.join(checkout, "requirements.txt")):
+        bin_dir = os.path.join(".venv", "Scripts" if os.name == "nt" else "bin")
+        commands += [[sys.executable, "-m", "venv", ".venv"],
+                     [os.path.join(bin_dir, "python"), "-m", "pip", "install", "--quiet", "-r", "requirements.txt"]]
+    return commands
+
+
+def _check_commands(checkout: str) -> list[str]:
+    """The repository's own checks: the commands under "Checks" in its CONTRIBUTING.md, else its package.json's
+    test and typecheck scripts. Only well-known test commands are kept: this text comes from the PR."""
+    commands: list[str] = []
+    try:
+        with open(os.path.join(checkout, "CONTRIBUTING.md"), encoding="utf-8", errors="replace") as f:
+            section = _CHECKS_SECTION.search(f.read())
+        if section:
+            commands = [line.strip() for line in section[1].splitlines()
+                        if line.strip() and not line.strip().startswith("#")]
+    except OSError:
+        pass
+    if not commands:
+        try:
+            with open(os.path.join(checkout, "package.json"), encoding="utf-8") as f:
+                scripts = json.load(f).get("scripts") or {}
+            commands = [cmd for name, cmd in (("test", "npm test"), ("typecheck", "npm run typecheck"))
+                        if isinstance(scripts, dict) and scripts.get(name)]
+        except (OSError, ValueError, AttributeError):
+            pass
+    return [cmd for cmd in commands if _SAFE_VERIFY.fullmatch(cmd)][:_MAX_REVIEW_CHECKS]
+
+
+async def prepare_review_checkout(checkout: str, folder: str | None) -> list[dict]:
+    """Install the checkout's dependencies, then run the repository's checks. One entry per command run:
+    {command, kind: "install" | "check", passed, exit_code, note?, tail?}. A failed install stops there: the
+    checks would only fail for the same reason. The complete output is kept as checks.log in the run's artifacts."""
+    results, log = [], []
+    steps = [("install", argv, shlex.join(argv)) for argv in _install_commands(checkout)]
+    steps += [("check", shlex.split(cmd), cmd) for cmd in _check_commands(checkout)]
+    for kind, argv, shown in steps:
+        if kind == "install" and argv[0] == sys.executable:
+            shown = shlex.join(["python", *argv[1:]])  # the bot's interpreter path is nobody's business
+        entry = {"command": shown, "kind": kind, "passed": False, "exit_code": None}
+        try:
+            exit_code, text = await _run_command(argv, checkout, config.AGENT_VERIFY_TIMEOUT)
+        except (OSError, ValueError) as e:
+            exit_code, text, entry["note"] = None, "", f"couldn't start: {e}"
+        else:
+            if exit_code is None:
+                entry["note"] = f"timed out after {config.AGENT_VERIFY_TIMEOUT}s"
+        entry.update(passed=exit_code == 0, exit_code=exit_code)
+        if not entry["passed"] and text.strip():
+            entry["tail"] = _tail(text)
+        log.append(f"$ {shown}\n{text}\n[{entry.get('note') or f'exit {exit_code}'}]\n")
+        results.append(entry)
+        if kind == "install" and not entry["passed"]:
+            break
+    if folder and log:
+        _write(folder, "checks.log", "\n".join(log))
+    return results
+
+
+def _check_word(entry: dict) -> str:
+    if entry["passed"]:
+        return "ok" if entry["kind"] == "install" else "passed"
+    return "FAILED (" + (entry.get("note") or f"exit {entry['exit_code']}") + ")"
+
+
+def review_prepared_note(results: list[dict]) -> str:
+    """What the reviewer is told about prepare_review_checkout's results ("" when nothing was run)."""
+    if not results:
+        return ""
+    lines = []
+    for entry in results:
+        lines.append(f"- `{entry['command']}`: {_check_word(entry)}")
+        if entry.get("tail"):
+            lines.append("  Its last lines:\n  ```\n" + "\n".join(f"  {x}" for x in entry["tail"].splitlines())
+                         + "\n  ```")
+    if any(e["kind"] == "install" and not e["passed"] for e in results):
+        advice = ("Installing the dependencies failed, so the checks were not run. Try the install yourself if it "
+                  "looks fixable from here; otherwise say in your summary which checks you could not run and why.")
+    else:
+        advice = ("The dependencies are installed: run these or any narrower test yourself to check a suspicion. "
+                  "Report a failing check as a finding, with what fails; say so if it looks unrelated to this PR.")
+    return REVIEW_PREPARED.format(owner=config.owner(), results="\n".join(lines), advice=advice)
 
 
 def _write(folder: str, name: str, text: str) -> None:
@@ -888,7 +1009,7 @@ async def _commentable_lines(checkout: str, base: str) -> dict[str, set[int]] | 
 
 async def pr_info(url: str) -> dict | None:
     """Title, description, author and base branch of a PR, for reviewing one no ticket opened."""
-    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "title,body,author,baseRefName,headRefOid")
+    out = await _gh(os.path.expanduser("~"), "pr", "view", url, "--json", "title,body,author,baseRefName,headRefOid,isCrossRepository")
     try:
         data = json.loads(out) if out else None
     except ValueError:
@@ -952,12 +1073,16 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     else:
         author = f"another AI coding agent ({t['backend']}:{t['model']})"
         objective = " ".join(t["objective"].split())
-    lines = None
+    lines, checks = None, []
     try:
         await _git(repo, "worktree", "add", "--detach", checkout, head)
         lines = await _commentable_lines(checkout, base)
+        # Not for a PR from a fork: the assistant doesn't run a stranger's install scripts and tests on its own.
+        if config.AGENT_REVIEW_SETUP and not (info or {}).get("isCrossRepository"):
+            checks = await prepare_review_checkout(checkout, artifacts_dir(t, run))
         system = REVIEW_PROMPT.format(owner=config.owner(), author=author, repo=t["repository"], pr=t["pr_url"],
-                                      head=head[:12], base=base, objective=objective)
+                                      head=head[:12], base=base, objective=objective,
+                                      prepared=review_prepared_note(checks))
         o = await BACKENDS[backend].run(
             "Review the pull request as your instructions say, then reply with the review.", checkout, model=model,
             budget_usd=config.AGENT_REVIEW_BUDGET_USD, system_prompt=system, key=-run["id"],
@@ -970,7 +1095,8 @@ async def review(task_id: int, backend: str, model: str, asked: bool = False) ->
     text = render_review(summary, comments) if o.ok else o.text
     verdict = verdict_of(summary) if o.ok else None
     payload = {"reviewer": who, "head": head, "verdict": verdict, "posted": False, "inline": 0,
-               "comments": len(comments)}
+               "comments": len(comments),
+               "checks": [{"command": c["command"], "kind": c["kind"], "passed": c["passed"]} for c in checks]}
     if o.ok and (config.AGENT_REVIEW_COMMENT or asked):
         posted, inline, note = await post_review(t, who, head, summary, comments, lines)
         payload.update(posted=posted, inline=inline)
@@ -1007,6 +1133,9 @@ def _review_message(t: dict, who: str, o: claude_code.Outcome, text: str, payloa
     if payload.get("posted"):
         on_code = f", with {payload['inline']} comment(s) on the code" if payload.get("inline") else ""
         lines.append(f"-# Posted on {t['pr_url']}{on_code}")
+    if payload.get("checks"):
+        lines.append("-# Run by the assistant before the review: " + " · ".join(
+            f"`{c['command']}` {'✅' if c['passed'] else '❌'}" for c in payload["checks"]))
     if payload.get("post_error"):
         lead = "Not all of it went on the code" if payload.get("posted") else "Couldn't post it on the PR"
         lines.append(f"-# {lead}: {payload['post_error'][:150]}")
