@@ -105,6 +105,12 @@ class DelegateTest(unittest.TestCase):
         async def fake_details(url):
             return self.pr_details.get(url)
         runner.pr_details = fake_details
+
+        async def fake_own_pr(task, text):  # the PR in a summary is the ticket's own; never ask the real GitHub
+            return store.pr_url(text)
+        if not hasattr(DelegateTest, "real_own_pr"):
+            DelegateTest.real_own_pr = staticmethod(runner._own_pr_in)
+        runner._own_pr_in = fake_own_pr
         config.AGENT_ARTIFACTS = os.path.join(_tmp, "artifacts")
         config.AGENT_AUTO_RETRIES = 1
         for f in (_log, _oc_log):
