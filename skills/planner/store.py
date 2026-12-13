@@ -354,9 +354,11 @@ def upsert_gcal(ev: dict) -> None:
 
 
 def prune_gcal(seen: set[str], start: str, end: str) -> int:
-    """Delete synced items overlapping [start, end] (what Google lists for that window) that no longer exist there."""
-    rows = conn.execute("SELECT id, gcal_id FROM items WHERE gcal_id IS NOT NULL AND COALESCE(end_at, due_at) >= ?"
-                        " AND due_at <= ?", (start, end)).fetchall()
+    """Delete synced items overlapping (start, end) that no longer exist in Google Calendar. Both bounds are strict,
+    like Google's own window (an event is listed only if it ends after timeMin and starts before timeMax), so an
+    event on the edge that Google left out is not mistaken for a deleted one."""
+    rows = conn.execute("SELECT id, gcal_id FROM items WHERE gcal_id IS NOT NULL AND COALESCE(end_at, due_at) > ?"
+                        " AND due_at < ?", (start, end)).fetchall()
     gone = [(r["id"],) for r in rows if r["gcal_id"] not in seen]
     conn.executemany("DELETE FROM items WHERE id=?", gone)
     conn.commit()

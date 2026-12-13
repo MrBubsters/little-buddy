@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _tmp = tempfile.mkdtemp()
@@ -197,6 +197,40 @@ class MultiDayTest(_Clock):
     def test_ongoing_event_deleted_in_google_is_pruned(self):
         self.sync(self.TRIP)
         store.prune_gcal(set(), "2030-03-11T12:00", "2030-04-11T12:00")  # what sync() passes on the 12th
+        self.assertIsNone(store.find_gcal("trip1"))
+
+    def sync_with_google_listing(self, *events) -> None:
+        """Run gcal.sync() as if Google's events.list returned exactly `events`."""
+        real = gcal.fetch_events
+        gcal.fetch_events = lambda: [gcal._normalize(ev) for ev in events]
+        try:
+            run(gcal.sync())
+        finally:
+            gcal.fetch_events = real
+
+    def test_event_that_ended_exactly_a_day_ago_survives_the_sync(self):
+        meeting = {"id": "m1", "summary": "Standup", "start": {"dateTime": "2030-03-11T09:30:00Z"},
+                   "end": {"dateTime": "2030-03-11T10:00:00Z"}}
+        self.sync(meeting)
+        # A day later to the minute: Google lists only events ending strictly after timeMin (now - 1 day),
+        # so it leaves this one out. It still exists, and the recap needs it.
+        self.set_now(datetime(2030, 3, 12, 10, 0))
+        self.sync_with_google_listing()
+        self.assertIsNotNone(store.find_gcal("m1"))
+
+    def test_event_starting_exactly_at_the_end_of_the_window_survives_the_sync(self):
+        far = {"id": "f1", "summary": "Far away", "start": {"dateTime": "2030-04-11T08:00:00Z"},
+               "end": {"dateTime": "2030-04-11T09:00:00Z"}}
+        self.sync(far)
+        # Google lists only events starting strictly before timeMax (now + GCAL_SYNC_DAYS).
+        self.set_now(datetime(2030, 4, 11, 8, 0) - timedelta(days=gcal.config.GCAL_SYNC_DAYS))
+        self.sync_with_google_listing()
+        self.assertIsNotNone(store.find_gcal("f1"))
+
+    def test_ongoing_event_deleted_in_google_is_pruned_by_the_sync(self):
+        self.sync(self.TRIP)
+        self.set_now(datetime(2030, 3, 12, 12, 0))
+        self.sync_with_google_listing()
         self.assertIsNone(store.find_gcal("trip1"))
 
     def test_moving_an_event_drops_its_old_end_until_the_next_sync(self):
