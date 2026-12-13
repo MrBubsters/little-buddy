@@ -205,6 +205,17 @@ A ticket is one of two kinds, decided by what you asked:
 A reply like "now fix it" in a report's thread turns it into a change on the same session, which then opens a PR.
 Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 
+### When the local model gives up
+
+If you ask the bot to look into something and the local model can't answer it (it replies "I'm not sure what
+you mean", "could you clarify?", "I can't find…" or nothing at all), the question is handed to a cloud model
+instead: the bot opens a report ticket on `AGENT_FALLBACK_TIER` (the `cheap` tier by default), says so in place of
+its own reply, and the answer is posted in the ticket's thread when it's done. If you named a repository the agent
+starts there; otherwise it starts in the bot's own repository, if that one is configured. Your other repositories
+are readable either way. This happens only for your own messages, only where the delegate skill is on, and
+only for questions: a request that only asks for a change still needs you to say what to change. Set
+`AGENT_FALLBACK_TIER=off` to turn it off.
+
 ## Threads, results and PR actions
 
 - **A thread per ticket.** Opening a ticket starts a Discord thread named after it. `queued`, `running`, the
@@ -251,6 +262,7 @@ Over the HTTP API, pass `"kind": "report"` to `POST /tickets`.
 | `AGENT_TIERS` / `AGENT_DEFAULT_TIER` | Worker tiers as `name=backend:model`, and the one used when unspecified. |
 | `AGENT_REVIEWERS` | Second-opinion reviewers for ticket PRs: tier names or `backend:model`. Empty = off. |
 | `AGENT_REVIEW_BUDGET_USD` / `AGENT_REVIEW_COMMENT` | Spend cap per review (default 1) / post automatic reviews on the PR, with comments on the code (default on). |
+| `AGENT_FALLBACK_TIER` | Tier that answers questions the local model gives up on ([above](#when-the-local-model-gives-up)). Default: `cheap` if it exists, else the default tier; `off` = never. |
 | `OPENCODE_PATH` | The OpenCode CLI. Default: found under `~/.nvm`, `~/.opencode/bin` or `~/.local/bin`. |
 | `AGENT_MAX_BUDGET_USD` / `AGENT_MONTHLY_BUDGET_USD` | Per run (enforced by Claude Code) / per month (checked before each run and review; runs still going count with their full budget, and so do runs that ended without reporting a cost after doing some work or being cut off, e.g. timed out or stopped). |
 | `AGENT_MAX_CONCURRENT` | Parallel runs. Keep 1 on a Pro plan. |

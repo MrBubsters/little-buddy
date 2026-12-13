@@ -495,6 +495,34 @@ async def shortcut(text: str, ctx: ToolContext) -> str | None:
     return None
 
 
+def _own_repository() -> str | None:
+    """The configured repository this assistant runs from, if it is one: questions about it are the likeliest."""
+    here = os.path.dirname(os.path.abspath(config.__file__))
+    return next((name for name, path in config.AGENT_REPOS.items()
+                 if os.path.isdir(path) and os.path.samefile(path, here)), None)
+
+
+def unsure(text: str, ctx: ToolContext) -> dict | None:
+    """The router model gave up on a request to look something up: hand it to the fallback tier (the cheapest
+    cloud model) as a read-only report ticket. Its answer is posted back when it's done."""
+    tier = config.AGENT_FALLBACK_TIER
+    if not (_enabled() and tier and ctx.is_owner) or not runner.asks_question(text):
+        return None
+    if runner.choose_mode(text, text, "report") != "report":
+        return None  # only asks for a change: that needs the owner's say on what to change, not a guess
+    earlier = [m for m in db.recent_messages(2, ctx.conversation) if m["role"] == "user"]
+    background = (f"\n\nTheir previous message, which may give context: \"{earlier[-1]['content'][:500]}\""
+                  if earlier else "")
+    objective = (f"{config.owner()} asked: \"{text.strip()[:1500]}\"{background}\n\nThe assistant's local model "
+                 f"couldn't answer this. Find the answer from the code, docs and configuration, then reply with a "
+                 f"direct, concise answer that names the files and settings involved.")
+    args = {"objective": objective, "kind": "report", "worker": tier}
+    repository = repo_named(text) or _own_repository()
+    if repository:
+        args["repository"] = repository
+    return {"name": "open_ticket", "arguments": args}
+
+
 # ---------- commands ----------
 @command("!tickets", "coding tickets handed to agents")
 async def _tickets_cmd(args: str, ctx) -> str:

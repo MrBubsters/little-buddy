@@ -617,10 +617,15 @@ _CHANGE = re.compile(
     r"optimi[sz]e|convert|move|split|merge (?:the|these)|set up|setup|configure|enable|disable|deploy)\b", re.I)
 _QUESTION = re.compile(
     r"\b(report(?:s|ing)? (?:back|on|to me)|report\b(?! (?:generator|page|feature|endpoint|view|template))|tell me|"
-    r"let me know|find out|figure out|check (?:whether|if|what|which|how|for)|look into|investigate|explain|"
+    r"let me know|find out|figure out|check (?:whether|if|what|which|how|for|where)|look into|where (?:is|are|do|does)|investigate|explain|"
     r"summari[sz]e|summary|overview|audit|assess|evaluate|compare|analy[sz]e|research|recommend|what (?:is|are|does|"
     r"do|would|should)|why (?:is|are|does|do|did)|how (?:does|do|is|are|many|much|would)|is there|are there|does it|"
     r"do we|which (?:files?|ones?|projects?|repos?)|list (?:the|all|every)|any (?:idea|thoughts))\b", re.I)
+
+
+def asks_question(text: str) -> bool:
+    """True when a message asks for something to be found out or explained (it may ask for a change too)."""
+    return bool(_QUESTION.search(text or ""))
 
 
 def wants_change(text: str) -> bool:

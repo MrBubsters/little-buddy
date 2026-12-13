@@ -41,6 +41,7 @@ config.CLAUDE_PATH = _fake
 config.OPENCODE_PATH = _fake_oc
 config.AGENT_TIERS = {"cheap": ("opencode", "openai/gpt-6-luna"), "standard": ("claude", "sonnet"), "strong": ("claude", "opus")}
 config.AGENT_DEFAULT_TIER = "standard"
+config.AGENT_FALLBACK_TIER = "cheap"
 config.AGENT_NEW_PROJECTS = os.path.join(_tmp, "new-projects")
 config.API_TOKEN = "secret-token"
 config.AGENT_WORKTREES = os.path.join(_tmp, "worktrees")
@@ -894,6 +895,43 @@ class SpecTest(DelegateTest):
                 r = await c.post("/tickets", data=b"{not json", headers={**AUTH, "Content-Type": "application/json"})
                 self.assertEqual(r.status, 400)
         run(go())
+
+    def _gives_up(self, said: str, ctx: ToolContext, reply: str = "I'm not sure what you mean by models. Could you "
+                  "please clarify?") -> str:
+        from core import agent, llm
+
+        class GivesUp(llm.Provider):
+            name = "fake"
+
+            async def chat(self, messages, tools=None, **kw):
+                return llm.Reply(reply)
+        llm.set_provider(GivesUp())
+        return run(agent.chat(said, ctx))
+
+    def test_a_question_the_local_model_gives_up_on_goes_to_the_cheap_tier(self):
+        said = "check where the models are defined for delegation in demo and report back with how to change them"
+        reply = self._gives_up(said, ToolContext(conversation="handoff"))
+        self.assertTrue(reply.startswith("I couldn't answer that myself"), reply)
+        self.assertIn("-# ✔ Queued ticket #", reply)
+        t = store.list_tasks()[0]
+        self.assertEqual((t["mode"], t["tier"], t["backend"], t["repository"]), ("report", "cheap", "opencode", "demo"))
+        self.assertIn(said, t["objective"])
+        # The history shows the hand-off as a tool call, so the model doesn't learn to give up.
+        saved = db.recent_messages(1, "handoff", with_tools=True)[0]
+        self.assertEqual(saved["tools"][0]["name"], "open_ticket")
+
+    def test_no_hand_off_when_it_answered_or_only_a_change_was_asked(self):
+        ctx = ToolContext(conversation="handoff2")
+        self.assertNotIn("Queued", self._gives_up("what does the scheduler do in demo?", ctx,
+                                                  reply="It runs due jobs every 30 seconds."))
+        self.assertNotIn("Queued", self._gives_up("fix the login bug in demo", ctx))  # a change needs the owner's say
+        self.assertNotIn("Queued", self._gives_up("look into why demo is slow", ToolContext(is_owner=False, speaker="Jo")))
+        config.AGENT_FALLBACK_TIER = ""
+        try:
+            self.assertNotIn("Queued", self._gives_up("look into why demo is slow", ctx))
+        finally:
+            config.AGENT_FALLBACK_TIER = "cheap"
+        self.assertEqual(store.list_tasks(), [])
 
     def test_ticket_status_shortcut(self):
         from core import router

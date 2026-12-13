@@ -234,6 +234,13 @@ def _reviewers(spec: str) -> list[tuple[str, str]]:
 AGENT_REVIEWERS = _reviewers(os.getenv("AGENT_REVIEWERS", ""))
 AGENT_REVIEW_BUDGET_USD = float(os.getenv("AGENT_REVIEW_BUDGET_USD", "1"))  # per review
 AGENT_REVIEW_COMMENT = _bool("AGENT_REVIEW_COMMENT", "true")  # also post each review as a PR comment
+# When the local model gives up on a request to look something up ("I'm not sure what you mean", "could you
+# clarify?"), the question goes to this tier as a read-only report ticket and its answer is posted back.
+# Empty = the "cheap" tier if there is one, else the default tier (never "local"). "off" = never hand off.
+_fallback = os.getenv("AGENT_FALLBACK_TIER", "").strip().lower()
+if not _fallback:
+    _fallback = "cheap" if "cheap" in AGENT_TIERS else AGENT_DEFAULT_TIER if AGENT_DEFAULT_TIER != "local" else ""
+AGENT_FALLBACK_TIER = _fallback if _fallback in AGENT_TIERS else ""
 AGENT_MAX_BUDGET_USD = float(os.getenv("AGENT_MAX_BUDGET_USD", "5"))        # per run (--max-budget-usd)
 AGENT_MONTHLY_BUDGET_USD = float(os.getenv("AGENT_MONTHLY_BUDGET_USD", "50"))  # sum of recorded run costs
 AGENT_MAX_CONCURRENT = int(os.getenv("AGENT_MAX_CONCURRENT", "1"))

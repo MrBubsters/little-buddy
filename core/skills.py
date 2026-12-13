@@ -13,6 +13,7 @@ Everything in a skill is optional:
     def health() -> dict: ...                     # {"ok": bool, "summary": "..."} for /health and !health
     def shortcut(text, ctx) -> str | None: ...    # answer an unmistakable message directly, without the model
     def reroute(text, ctx) -> str | None: ...     # the area that should handle a message sent in the wrong channel
+    def unsure(text, ctx) -> dict | None: ...     # a tool call ({"name", "arguments"}) that answers a message the model gave up on
     async def thread_message(thread_id, text, ctx) -> str | None: ...   # a message in a thread the skill owns
 
 Turn skills off with SKILLS_DISABLED=name1,name2. A skill that fails to load is skipped with a
